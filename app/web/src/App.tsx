@@ -4,19 +4,21 @@ import { Layout } from './components/Layout'
 import { RequireAuth } from './components/RequireAuth'
 import { Placeholder } from './routes/Placeholder'
 
-// Routes are lazy-loaded so the heavy KaTeX/Whiteboard/Games code only ships when visited.
+// Routes are lazy-loaded so the heavy KaTeX/Whiteboard code only ships when visited.
 const NewTest = lazy(() => import('./routes/NewTest').then((m) => ({ default: m.NewTest })))
 const Worksheet = lazy(() => import('./routes/Worksheet').then((m) => ({ default: m.Worksheet })))
 const Practice = lazy(() => import('./routes/Practice').then((m) => ({ default: m.Practice })))
 const MyTests = lazy(() => import('./routes/MyTests').then((m) => ({ default: m.MyTests })))
 const TestRunner = lazy(() => import('./routes/TestRunner').then((m) => ({ default: m.TestRunner })))
 const Stats = lazy(() => import('./routes/Stats').then((m) => ({ default: m.Stats })))
+const Analysis = lazy(() => import('./routes/Analysis').then((m) => ({ default: m.Analysis })))
+const Mistakes = lazy(() => import('./routes/Mistakes').then((m) => ({ default: m.Mistakes })))
 const Bank = lazy(() => import('./routes/Bank').then((m) => ({ default: m.Bank })))
 const Whiteboard = lazy(() => import('./routes/Whiteboard').then((m) => ({ default: m.Whiteboard })))
-const Games = lazy(() => import('./routes/Games').then((m) => ({ default: m.Games })))
 const Friends = lazy(() => import('./routes/Friends').then((m) => ({ default: m.Friends })))
 const Pk = lazy(() => import('./routes/Pk').then((m) => ({ default: m.Pk })))
 const Classes = lazy(() => import('./routes/Classes').then((m) => ({ default: m.Classes })))
+const School = lazy(() => import('./routes/School').then((m) => ({ default: m.School })))
 const Login = lazy(() => import('./routes/Login').then((m) => ({ default: m.Login })))
 
 export default function App() {
@@ -28,9 +30,17 @@ export default function App() {
         <Route path="practice" element={<Practice />} />
         <Route path="tests" element={<MyTests />} />
         <Route path="stats" element={<Stats />} />
+        <Route path="analysis" element={<Analysis />} />
         <Route path="questions" element={<Bank />} />
         <Route path="whiteboard" element={<Whiteboard />} />
-        <Route path="games" element={<Games />} />
+        <Route
+          path="mistakes"
+          element={
+            <RequireAuth>
+              <Mistakes />
+            </RequireAuth>
+          }
+        />
         <Route
           path="friends"
           element={
@@ -52,6 +62,14 @@ export default function App() {
           element={
             <RequireAuth>
               <Classes />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="school"
+          element={
+            <RequireAuth>
+              <School />
             </RequireAuth>
           }
         />

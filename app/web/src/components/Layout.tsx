@@ -10,7 +10,6 @@ import {
   Edit3,
   FileText,
   Folder,
-  Gamepad2,
   LogIn,
   LogOut,
   Moon,
@@ -19,7 +18,9 @@ import {
   Sun,
   Swords,
   Target,
+  TrendingUp,
   Users,
+  XCircle,
 } from './icons'
 
 interface Tab {
@@ -37,12 +38,14 @@ const tabs: Tab[] = [
   { to: '/practice', labelKey: 'tabPractice', icon: <Target size={18} /> },
   { to: '/tests', labelKey: 'tabTests', icon: <FileText size={18} /> },
   { to: '/stats', labelKey: 'tabStats', icon: <BarChart2 size={18} /> },
+  { to: '/mistakes', labelKey: 'tabMistakes', icon: <XCircle size={18} />, authOnly: true },
+  { to: '/analysis', labelKey: 'tabReport', icon: <TrendingUp size={18} />, authOnly: true },
   { to: '/questions', labelKey: 'tabBank', icon: <Folder size={18} /> },
   { to: '/whiteboard', labelKey: 'tabWhiteboard', icon: <Edit3 size={18} /> },
-  { to: '/games', labelKey: 'tabGames', icon: <Gamepad2 size={18} /> },
   { to: '/friends', labelKey: 'tabFriends', icon: <Users size={18} />, authOnly: true },
   { to: '/pk', labelKey: 'tabPK', icon: <Swords size={18} />, authOnly: true },
   { to: '/classes', labelKey: 'tabClasses', icon: <School size={18} />, authOnly: true },
+  { to: '/school', labelKey: 'tabSchool', icon: <BookOpen size={18} />, authOnly: true },
 ]
 
 export function Layout() {

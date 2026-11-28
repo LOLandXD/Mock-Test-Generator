@@ -391,23 +391,32 @@ button.btn:hover {
 
 /* auth */
 .auth-box {
-  max-width: 420px;
-  margin: 40px auto 0;
+  max-width: 560px;
+  margin: 56px auto 0;
+  padding: 36px 44px 30px;
+}
+
+.auth-box h2 {
+  font-size: 30px;
+}
+
+.auth-box > p {
+  font-size: 16px !important;
 }
 
 .auth-tabs {
   display: flex;
   gap: 4px;
-  margin-top: 14px;
+  margin-top: 18px;
 }
 
 .auth-tab {
   flex: 1;
   text-align: center;
-  padding: 8px;
-  border-radius: 8px;
+  padding: 11px;
+  border-radius: 10px;
   cursor: pointer;
-  font-size: 14px;
+  font-size: 16px;
   color: var(--ink-2);
   background: var(--surface-2);
 }
@@ -420,24 +429,26 @@ button.btn:hover {
 .auth-form {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-top: 14px;
+  gap: 8px;
+  margin-top: 18px;
 }
 
 .auth-form label {
-  font-size: 13px;
+  font-size: 15px;
   color: var(--ink-2);
 }
 
 .auth-form input {
-  font-size: 15px;
-  padding: 9px 12px;
+  font-size: 18px;
+  padding: 13px 16px;
   border: 1.5px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
 }
 
 .auth-form .btn {
-  margin-top: 10px;
+  margin-top: 14px;
+  font-size: 17px;
+  padding: 12px;
 }
 
 .auth-msg {
@@ -1392,66 +1403,6 @@ table.stats th {
   border-color: var(--primary);
 }
 
-/* games */
-.game-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 14px;
-}
-
-.game-card {
-  cursor: pointer;
-  transition: transform 0.12s, box-shadow 0.12s;
-}
-
-.game-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 18px var(--shadow-hover);
-}
-
-.game-card h3 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.gw-wrap {
-  display: flex;
-  gap: 18px;
-  flex-wrap: wrap;
-  align-items: flex-start;
-}
-
-.gw-canvas-box {
-  border: 1.5px solid var(--border-2);
-  border-radius: 8px;
-  background: var(--plot-bg);
-}
-
-.gw-ctl {
-  min-width: 230px;
-  max-width: 280px;
-}
-
-.gw-ctl label {
-  font-size: 13px;
-  color: var(--ink-2);
-  display: block;
-  margin: 8px 0 2px;
-}
-
-.gw-input {
-  width: 100%;
-  font-size: 16px;
-  padding: 9px 10px;
-  border: 1.5px solid var(--border-2);
-  border-radius: 8px;
-  font-family: ui-monospace, Menlo, monospace;
-}
-
-
-
-
 /* ---------- worksheet ---------- */
 .ws-upload {
   display: flex;
@@ -1535,11 +1486,436 @@ table.stats th {
 }
 
 /* ---------- practice drills ---------- */
+.dr-genre {
+  margin-top: 28px;
+}
+
+.dr-genre-head {
+  font-size: 21px;
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 2px solid var(--accent, var(--border));
+}
+
+.dr-genre .dr-cat {
+  margin-top: 18px;
+}
+
+.dr-genre .dr-cat-head {
+  font-size: 15.5px;
+  color: var(--ink-2);
+}
+
+.dr-cat {
+  margin-top: 22px;
+}
+
+/* ---------- LC-style document tiles (school / class materials) ---------- */
+.doc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.doc-tile {
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 8px);
+  padding: 10px 12px;
+  background: var(--panel, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.doc-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.doc-tile-icon {
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
+
+.doc-tile-name {
+  font-weight: 600;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-tile-meta {
+  font-size: 12px;
+}
+
+.doc-tile-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: auto;
+}
+
+.doc-tile-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  text-decoration: none;
+}
+
+.doc-upload {
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.doc-teacher-bar {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+
+.doc-cat {
+  margin-top: 14px;
+}
+
+.doc-class {
+  margin-top: 10px;
+  border-top: 1px dashed var(--border);
+  padding-top: 8px;
+}
+
+.doc-class-head {
+  margin: 0 0 6px;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+
+.btn.ghost.danger {
+  color: var(--danger, #b3402e);
+}
+
+.dr-cat-head {
+  border-bottom: 2px solid var(--border);
+  padding-bottom: 6px;
+  margin-bottom: 12px;
+  font-size: 18px;
+}
+
+.dr-custom {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.dr-custom label {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.dr-custom input {
+  width: 110px;
+  font-size: 15px;
+  padding: 6px 10px;
+  border: 1.5px solid var(--border);
+  border-radius: 8px;
+}
+
 .dr-levels {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
 }
+
+/* ---------- analysis report + mistakes ---------- */
+.an-page .card {
+  margin-bottom: 16px;
+}
+
+/* the report renders as a paper document (like the teacher's sample),
+   independent of the app's light/dark theme */
+.an-paper {
+  background: #f7f4ec;
+  color: #22332b;
+  border-radius: 6px;
+  padding: 30px 36px;
+  font-family: Georgia, 'Times New Roman', 'Songti SC', 'SimSun', serif;
+  margin-bottom: 16px;
+}
+
+.an-doc-title {
+  text-align: center;
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.an-doc-sub {
+  text-align: center;
+  color: #5c6f64;
+  font-size: 14px;
+  margin: 6px 0 18px;
+}
+
+.an-paper .an-report {
+  margin-bottom: 18px;
+}
+
+.an-paper .an-report h4 {
+  margin: 16px 0 8px;
+  border-bottom: 2px solid #315c4b;
+  padding-bottom: 4px;
+  color: #22332b;
+  font-size: 17px;
+}
+
+.an-paper .an-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  background: #fffef9;
+}
+
+.an-paper .an-table th,
+.an-paper .an-table td {
+  border: 1px solid #b8c6bd;
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.an-paper .an-table th {
+  background: #315c4b;
+  color: #f2f5f1;
+  font-weight: 600;
+}
+
+.an-paper .an-pct {
+  color: #5c6f64;
+  font-size: 12.5px;
+}
+
+.an-paper .an-refs {
+  color: #7a6c3a;
+  font-size: 12.5px;
+}
+
+.an-paper .an-note {
+  color: #5c6f64;
+}
+
+.an-paper .an-weak {
+  margin: 6px 0;
+  padding-left: 22px;
+}
+
+.an-paper .an-weak li {
+  margin: 4px 0;
+}
+
+.an-paper .an-advice {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.an-paper .an-advice li {
+  margin: 5px 0;
+}
+
+.an-paper .an-delta.up {
+  color: #2e7d4f;
+  font-weight: 600;
+}
+
+.an-paper .an-delta.down {
+  color: #b3402e;
+  font-weight: 600;
+}
+
+.an-paper .an-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 12px 0 4px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.an-paper .an-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 36px;
+}
+
+.an-paper .an-bar-val {
+  font-size: 11.5px;
+  color: #22332b;
+}
+
+.an-paper .an-bar-track {
+  width: 22px;
+  height: 90px;
+  display: flex;
+  align-items: flex-end;
+  background: #ede8d8;
+  border: 1px solid #b8c6bd;
+}
+
+.an-paper .an-bar-fill {
+  width: 100%;
+  background: #315c4b;
+}
+
+.an-paper .an-bar.on .an-bar-fill {
+  background: #7a6c3a;
+}
+
+.an-paper .an-bar-date {
+  font-size: 11px;
+  color: #5c6f64;
+  white-space: nowrap;
+}
+
+@media print {
+  .an-paper {
+    background: #fff;
+    padding: 0;
+  }
+}
+
+.an-report h4 {
+  margin: 14px 0 8px;
+  border-bottom: 1.5px solid var(--border);
+  padding-bottom: 4px;
+}
+
+.an-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.an-table th,
+.an-table td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.an-table th {
+  background: var(--surface-2);
+}
+
+.an-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.an-pick {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  border: 1.5px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  max-width: 340px;
+}
+
+.an-pick.on {
+  border-color: var(--primary);
+  background: var(--surface-sel);
+}
+
+.an-kp-list {
+  margin-top: 6px;
+}
+
+.an-kp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0;
+}
+
+.an-kp-name {
+  min-width: 140px;
+}
+
+.an-cls-table input,
+.an-cls-table select {
+  width: 100%;
+  font-size: 14px;
+  padding: 5px 8px;
+  border: 1.5px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.an-cls-actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.ms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ms-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 14px;
+}
+
+.ms-meta {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.ms-badge {
+  font-size: 13px;
+  background: var(--surface-2);
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+
+.ms-kp {
+  font-size: 13px;
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.ms-q {
+  max-height: 90px;
+  overflow: auto;
+}
+
+.ms-note {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
 .dr-run {
   max-width: 560px;
   margin: 0 auto;

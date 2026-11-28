@@ -5,6 +5,9 @@ bank_real/
 .playwright-mcp/
 results.jsonl
 *.png
+*.jpg
+*.jpeg
+*.webp
 scraper/aops_session.json
 __pycache__/
 .DS_Store
@@ -39,3 +42,17 @@ screenshots/*
 
 # classifier run output - regenerable, never commit
 classifier/out/
+
+# local-only school crawler, credentials & crawled data - never commit
+shsid_credentials
+shsid_credentials.example
+raw/shsid/
+scraper/shsid_crawler.py
+scripts/shsid_watch.sh
+
+# WeChat open-platform credentials (website app) - local only
+wechat.json
+
+# class/school document stores (uploaded files, runtime data)
+class_docs/
+class_docs.json

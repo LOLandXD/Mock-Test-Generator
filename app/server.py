@@ -4,14 +4,20 @@ Run:  .venv/bin/python app/server.py  (then open http://localhost:8020)
 Stdlib only. Serves tests from tests/*.json, generates new tests from bank/<slug>_*.json.
 """
 import hashlib
+import io
 import json
 import mimetypes
 import os
 import random
 import re
 import secrets
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -201,6 +207,109 @@ def current_user(cookie_header):
     return s["username"]
 
 
+# ---------- WeChat scan-login (website app, open.weixin.qq.com; opt-in) ----------
+# Requires a registered WeChat Open Platform "website application". The admin
+# provides WX_APPID / WX_APPSECRET via env or a gitignored wechat.json at the
+# repo root ({"appid": "...", "secret": "..."}); until then every endpoint
+# reports "not configured". First scan auto-registers a local account bound to
+# the WeChat openid; later scans log straight in.
+_wechat_cache = None
+_wechat_states = {}  # state -> expiry epoch (in-memory, single process)
+
+
+def _wechat_creds():
+    global _wechat_cache
+    if _wechat_cache is None:
+        appid = os.environ.get("WX_APPID", "").strip()
+        secret = os.environ.get("WX_APPSECRET", "").strip()
+        f = ROOT / "wechat.json"
+        if (not appid or not secret) and f.exists():
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+                appid = appid or str(doc.get("appid", "")).strip()
+                secret = secret or str(doc.get("secret", "")).strip()
+            except Exception:
+                pass
+        _wechat_cache = {"appid": appid, "secret": secret}
+    return _wechat_cache
+
+
+def _wechat_state_new():
+    now = time.time()
+    for k in [k for k, v in _wechat_states.items() if v < now]:
+        _wechat_states.pop(k, None)
+    st = secrets.token_urlsafe(16)
+    _wechat_states[st] = now + 600  # 10 min, single use
+    return st
+
+
+def _wechat_state_take(st):
+    exp = _wechat_states.pop(st or "", None)
+    return bool(exp and exp > time.time())
+
+
+def _wechat_token(code):
+    """Exchange a scan-login code for {openid, access_token, ...}."""
+    import urllib.parse
+    import urllib.request
+    c = _wechat_creds()
+    url = ("https://api.weixin.qq.com/sns/oauth2/access_token?appid="
+           + urllib.parse.quote(c["appid"]) + "&secret=" + urllib.parse.quote(c["secret"])
+           + "&code=" + urllib.parse.quote(code) + "&grant_type=authorization_code")
+    req = urllib.request.Request(url, headers={"User-Agent": "MockTest/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _wechat_userinfo(access_token, openid):
+    """Best-effort nickname/headimg for a fresh account; {} on any failure."""
+    import urllib.parse
+    import urllib.request
+    try:
+        url = ("https://api.weixin.qq.com/sns/userinfo?access_token="
+               + urllib.parse.quote(access_token) + "&openid=" + urllib.parse.quote(openid))
+        req = urllib.request.Request(url, headers={"User-Agent": "MockTest/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            doc = json.loads(r.read().decode("utf-8"))
+        return doc if isinstance(doc, dict) and doc.get("openid") else {}
+    except Exception:
+        return {}
+
+
+def _wechat_find_or_create(openid, info=None):
+    """Local account bound to a WeChat openid; created on first scan."""
+    info = info or {}
+    users = _read_users()
+    for u in users.values():
+        if u.get("wechat_openid") == openid:
+            return u["username"]
+    base = "wx_" + re.sub(r"[^a-z0-9]", "", openid.lower())[-8:]
+    username, i = base, 2
+    while username in users:
+        username = f"{base}{i}"
+        i += 1
+    users[username] = {
+        "username": username,
+        "role": "student",
+        "wechat": True,
+        "wechat_openid": openid,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    nick = (info.get("nickname") or "").strip()
+    if nick:
+        users[username]["nickname"] = nick[:40]
+    _write_users(users)
+    return username
+
+
+def _wechat_done_page(ok, msg):
+    color = "#2e7d4f" if ok else "#b3402e"
+    return ("<!doctype html><meta charset='utf-8'><title>MockTest</title>"
+            "<body style=\"font-family:system-ui;text-align:center;padding-top:80px\">"
+            f"<p style=\"font-size:20px;color:{color}\">{msg}</p>"
+            "<p style=\"color:#666;font-size:13px\">MockTest Maker</p></body>")
+
+
 # --- online presence (in-memory; single process) ---
 ONLINE_WINDOW = 90  # seconds without a request => offline
 _active = {}        # username -> last request timestamp
@@ -283,15 +392,65 @@ def _doc_visible_to(doc, school_norm):
     return _norm_school(doc.get("school")) == school_norm
 
 
-# ---------- worksheets (upload a text/json file -> printable worksheet) ----------
+# --- class documents storage (students AND teachers of the class can upload) ---
+CLASS_DOCS_FILE = ROOT / "class_docs.json"
+CLASS_DOCS_DIR = ROOT / "class_docs"
+CLASS_DOC_VIEWABLE = ("pdf", "png", "jpg", "jpeg", "txt", "md")
+
+
+def _read_class_docs():
+    return _load_json(CLASS_DOCS_FILE, {})
+
+
+def _write_class_docs(d):
+    _save_json(CLASS_DOCS_FILE, d)
+
+
+def _class_doc_file(doc):
+    return CLASS_DOCS_DIR / f"{doc['id']}.{doc['ext']}"
+
+
+def _class_member(code, user):
+    """The class dict if user is its teacher or a student, else None."""
+    c = _read_classes().get(code)
+    if not c or not user:
+        return None
+    if user == c.get("teacher") or user in c.get("students", []):
+        return c
+    return None
+
+
+def _doc_json_ok(data):
+    """Shared upload validation -> (title, filename, ext, blob) or (None, error_msg)."""
+    import base64
+    raw_name = os.path.basename(data.get("filename") or "")[:120]
+    ext = raw_name.rsplit(".", 1)[1].lower() if "." in raw_name else ""
+    title = (data.get("title") or "").strip()[:120]
+    if ext not in DOC_MIME:
+        return None, "file type not allowed"
+    try:
+        blob = base64.b64decode(data.get("data_b64") or "", validate=True)
+    except Exception:
+        return None, "bad file data"
+    if not blob:
+        return None, "empty file"
+    if len(blob) > DOC_MAX_BYTES:
+        return None, "file too large (max 25 MB)"
+    return (title or raw_name.rsplit(".", 1)[0], raw_name, ext, blob), None
+
+
+# ---------- worksheets (upload a text/json/pdf/image file -> printable worksheet) ----------
 WORKSHEETS_DIR = ROOT / "worksheets"
-WS_MAX_BYTES = 1024 * 1024  # 1 MB raw — text files only
-WS_EXTS = ("txt", "md", "json")
-WS_Q_RE = re.compile(r"^\s*(?:#{1,6}\s*)?(?:q(?:uestion)?\s*)?(\d{1,3})[.)]\s+", re.I)
-WS_CHOICE_RE = re.compile(r"^\s*([A-E])[.)]\s+")
-WS_ANS_SECTION_RE = re.compile(r"^\s*#*\s*(?:answers?|answer key|keys?)\s*:?\s*$", re.I)
-WS_ANS_ENTRY_RE = re.compile(r"^\s*(\d{1,3})[.)]\s+(.+)$")
-WS_INLINE_ANS_RE = re.compile(r"^\s*\**\s*answer\s*:\s*\**\s*(.+?)\s*$", re.I)
+WS_MAX_BYTES = 10 * 1024 * 1024  # 10 MB raw (pdf/images)
+WS_TEXT_MAX_BYTES = 1024 * 1024  # 1 MB for text files
+WS_EXTS = ("txt", "md", "json", "docx", "pdf", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff")
+WS_TEXT_EXTS = ("txt", "md", "json")
+WS_IMAGE_EXTS = ("png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff")
+WS_Q_RE = re.compile(r"^\s*(?:#{1,6}\s*)?(?:q(?:uestion)?\s*)?(?:第\s*)?(\d{1,3})(?:\s*题)?\s*[、.)）:：]\s*", re.I)
+WS_CHOICE_RE = re.compile(r"^\s*([A-Ea-e])[.)．]\s+")
+WS_ANS_SECTION_RE = re.compile(r"^\s*#*\s*(?:answers?|answer key|keys?|答案|参考答案|解答)\s*[:：]?\s*$", re.I)
+WS_ANS_ENTRY_RE = re.compile(r"^\s*(\d{1,3})[.)．\、]\s+(.+)$")
+WS_INLINE_ANS_RE = re.compile(r"^\s*\**\s*(?:answer|答案)\s*[:：]\s*\**\s*(.+?)\s*$", re.I)
 
 
 def parse_worksheet_text(text, fallback_title):
@@ -332,7 +491,7 @@ def parse_worksheet_text(text, fallback_title):
             continue
         m_c = WS_CHOICE_RE.match(line)
         if section != "answers" and order and m_c:
-            questions[order[-1]]["choices"][m_c.group(1)] = line[m_c.end():].strip()
+            questions[order[-1]]["choices"][m_c.group(1).upper()] = line[m_c.end():].strip()
             continue
         if section != "answers" and order:
             questions[order[-1]]["lines"].append(line)
@@ -389,17 +548,100 @@ def parse_worksheet_json(text, fallback_title):
     return (title or fallback_title), items
 
 
+def extract_pdf_text(blob):
+    """Pull the embedded text layer out of a PDF (no OCR).
+
+    Needs the optional 'pypdf' package (same ad-hoc dep as the scrapers).
+    Scanned PDFs have no text layer — raise with a clear hint instead of
+    silently producing garbage.
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise ValueError("PDF support needs pypdf — run: pip install pypdf")
+    try:
+        reader = PdfReader(io.BytesIO(blob))
+    except Exception as e:
+        raise ValueError(f"could not read PDF: {e}")
+    text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    if not text.strip():
+        raise ValueError("this PDF has no text layer (it looks scanned) — "
+                         "upload a text-based PDF or a .txt/.md file instead")
+    return text
+
+
+def extract_docx_text(blob):
+    """Extract text from a .docx (Office Open XML) using only the stdlib.
+
+    Reads word/document.xml and rebuilds one line per paragraph. Embedded
+    images are IGNORED — scans inside docx get a clear error instead of
+    being sent to any AI/OCR service (this pipeline never uses tokens).
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(blob))
+        xml = zf.read("word/document.xml")
+    except zipfile.BadZipFile:
+        raise ValueError("could not read .docx — is it a real Word document?")
+    except KeyError:
+        raise ValueError("this .docx has no word/document.xml — unsupported file")
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as e:
+        raise ValueError(f"could not parse the .docx content: {e}")
+    lines = []
+    for p in root.iter(W + "p"):
+        lines.append("".join(t.text or "" for t in p.iter(W + "t")))
+    text = "\n".join(lines)
+    if not text.strip():
+        raise ValueError("no text found in this .docx (it looks like scanned images) — "
+                         "type the questions as .txt/.md instead; uploads are never sent to an AI")
+    return text
+
+
+def extract_image_text(blob, ext):
+    """OCR an image with the Tesseract CLI (no tokens, no extra Python deps).
+
+    Math OCR is rough — fractions/exponents often come out mangled — so the
+    result still goes through the normal text parser and may need cleanup.
+    """
+    if not shutil.which("tesseract"):
+        raise ValueError("image OCR needs the Tesseract CLI — install it, e.g.: brew install tesseract")
+    with tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=False) as f:
+        f.write(blob)
+        tmp = f.name
+    try:
+        proc = subprocess.run(["tesseract", tmp, "stdout", "--psm", "6"],
+                              capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise ValueError("OCR timed out")
+    finally:
+        os.unlink(tmp)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ValueError("OCR found no text in this image")
+    return proc.stdout.decode("utf-8", "replace")
+
+
 def generate_worksheet(filename, blob, owner):
     ext = filename.rsplit(".", 1)[1].lower() if "." in filename else ""
     if ext not in WS_EXTS:
-        raise ValueError(f"file type .{ext or '?'} not supported — use .txt, .md or .json")
-    if len(blob) > WS_MAX_BYTES:
-        raise ValueError("file too large (max 1 MB)")
-    try:
-        text = blob.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError("file must be UTF-8 text")
-    fallback = re.sub(r"\.(txt|md|json)$", "", filename, flags=re.I).replace("_", " ").strip()[:120] or "Worksheet"
+        raise ValueError(f"file type .{ext or '?'} not supported — use "
+                         f"{', '.join('.' + e for e in WS_EXTS)}")
+    limit = WS_TEXT_MAX_BYTES if ext in WS_TEXT_EXTS else WS_MAX_BYTES
+    if len(blob) > limit:
+        raise ValueError(f"file too large (max {limit // (1024 * 1024)} MB)")
+    if ext in WS_TEXT_EXTS:
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("file must be UTF-8 text")
+    elif ext == "pdf":
+        text = extract_pdf_text(blob)
+    elif ext == "docx":
+        text = extract_docx_text(blob)
+    else:
+        text = extract_image_text(blob, ext)
+    fallback = re.sub(r"\.([a-z0-9]+)$", "", filename, flags=re.I).replace("_", " ").strip()[:120] or "Worksheet"
     if ext == "json":
         title, items = parse_worksheet_json(text, fallback)
     else:
@@ -711,6 +953,67 @@ def _practice_file(user):
     base = ROOT / "users" / user
     base.mkdir(parents=True, exist_ok=True)
     return base / "practice.json"
+
+
+def _clean_details(details):
+    """Sanitize the per-question result detail array: [{n, given, ok}]."""
+    if not isinstance(details, list):
+        return []
+    out = []
+    for d in details[:200]:
+        if not isinstance(d, dict):
+            continue
+        try:
+            out.append({
+                "n": int(d.get("n")),
+                "given": str(d.get("given", ""))[:100],
+                "ok": bool(d.get("ok")),
+            })
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _classification_file(test_id):
+    """Per-test question classification, written by teachers (kp/diff/note per question n)."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", str(test_id))[:80]
+    return TESTS / f"{safe}.cls.json"
+
+
+def _load_classification(test_id):
+    try:
+        return json.loads(_classification_file(test_id).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _clean_classification(items):
+    """Sanitize {n: {kp, diff, note}} from the teacher editor."""
+    out = {}
+    if not isinstance(items, dict):
+        return out
+    for k, v in items.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            n = int(k)
+        except (TypeError, ValueError):
+            continue
+        entry = {}
+        kp = str(v.get("kp", "")).strip()[:80]
+        note = str(v.get("note", "")).strip()[:300]
+        if kp:
+            entry["kp"] = kp
+        if note:
+            entry["note"] = note
+        try:
+            diff = int(v.get("diff"))
+            if 1 <= diff <= 5:
+                entry["diff"] = diff
+        except (TypeError, ValueError):
+            pass
+        out[str(n)] = entry
+    return out
 
 
 def list_tests(user=None):
@@ -1240,6 +1543,125 @@ def generate_test(slug, round_name=None, user=None, version=1):
     return test
 
 
+def _diff_level(q):
+    """Extract the numeric difficulty level (partner's amc20 1-20 scale) from a question/variant."""
+    d = (q or {}).get("difficulty") or {}
+    try:
+        return float(d.get("level"))
+    except (TypeError, ValueError):
+        return None
+
+
+def build_similar_test(user, items):
+    """Build a practice test from the same banks, at the positions the student got wrong.
+
+    Each item is {test_id, n}. The original test is looked up (user dir then global),
+    the bank slug is recovered from the test id (`<slug>_rand_...`), and for every
+    requested position one sibling variant (same position, different source) is drawn.
+    Falls back to the original question itself when the bank has no sibling.
+    """
+    questions = []
+    total_points = 0
+    sources = set()
+    for item in items:
+        tid = re.sub(r"[^A-Za-z0-9_-]", "", str(item.get("test_id", "")))[:80]
+        n = int(item.get("n"))
+        f = None
+        tdir = _tests_dir(user)
+        if (tdir / f"{tid}.json").exists():
+            f = tdir / f"{tid}.json"
+        elif (TESTS / f"{tid}.json").exists():
+            f = TESTS / f"{tid}.json"
+        if not f:
+            continue
+        try:
+            tdata = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        orig = next((q for q in tdata.get("questions", []) if q.get("n") == n), None)
+        if not orig:
+            continue
+        slug = tid.split("_rand_")[0]
+        if slug not in COMP_META:
+            continue
+        q = dict(orig)
+        version = tdata.get("bank_version", 1)
+        try:
+            bank = load_bank(slug, version=version)
+            siblings = [v for v in bank if v.get("source") != orig.get("source")]
+            pick = None
+            # 1) same topic (classifier tag) AND closest difficulty level — the
+            #    partner's amc20 scale makes 'similar' precise, not just 'same chapter'
+            orig_tag = (orig.get("classification") or {}).get("primary")
+            orig_level = _diff_level(orig)
+            if orig_level is None:
+                # older tests lack embedded fields — recover from the bank by source
+                orig_v = next((v for v in bank if v.get("source") == orig.get("source")), None)
+                orig_tag = orig_tag or ((orig_v or {}).get("classification") or {}).get("primary")
+                orig_level = _diff_level(orig_v)
+            if orig_tag:
+                same_topic = [v for v in siblings
+                              if (v.get("classification") or {}).get("primary") == orig_tag]
+                if same_topic:
+                    def _key(v):
+                        lv = _diff_level(v)
+                        dl = abs(lv - orig_level) if (lv is not None and orig_level is not None) else 999
+                        return (dl, abs(int(v.get("position", n)) - n))
+                    same_topic.sort(key=_key)
+                    pick = random.choice(same_topic[:3])
+            # 2) fallback: same position, different source (classic difficulty-ramp match)
+            if pick is None:
+                same_pos = [v for v in siblings if v.get("position") == n]
+                if same_pos:
+                    pick = random.choice(same_pos)
+            if pick is None and siblings:
+                pick = random.choice(siblings)
+            if pick:
+                figure = pick.get("figure")
+                if figure:
+                    figure = dict(figure)
+                    src = figure.get("src")
+                    if src and not src.startswith("/"):
+                        figure["src"] = "/" + src
+                q = {
+                    "n": n, "source": pick["source"], "question": pick["question"],
+                    "choices": pick.get("choices"), "answer": pick["answer"],
+                    "solution": pick.get("solution"),
+                    "type": pick.get("type", orig.get("type", "multiple_choice")),
+                    "points": orig.get("points", 1),
+                    "figure": figure,
+                }
+                for key in ("classification", "difficulty"):
+                    if pick.get(key):
+                        q[key] = pick[key]
+        except Exception:
+            pass  # keep the original question if the bank can't be read
+        if q["source"] in sources:
+            continue
+        sources.add(q["source"])
+        total_points += q.get("points", 1)
+        questions.append(q)
+    if not questions:
+        raise ValueError("no questions could be matched to a bank — similar practice unavailable")
+    questions.sort(key=lambda q: q["n"])
+    n_q = len(questions)
+    tlim = max(5, min(75, 3 * n_q))
+    gen_time = time.strftime("%Y-%m-%d %H:%M")
+    test = {
+        "id": f"similar_{secrets.token_hex(4)}",
+        "competition": "Similar Practice",
+        "category": "Math",
+        "title": f"Similar Practice — {n_q} questions · {gen_time}",
+        "instructions": f"{n_q} questions · {tlim} minutes. Same positions as your missed questions, fresh variants.",
+        "time_limit_min": tlim,
+        "total_points": total_points,
+        "questions": questions,
+    }
+    (_tests_dir(user) / f"{test['id']}.json").write_text(
+        json.dumps(test, ensure_ascii=False, indent=1), encoding="utf-8")
+    return test
+
+
 def read_results(user=None):
     rfile = _results_file(user)
     if not rfile.exists():
@@ -1378,7 +1800,15 @@ class Handler(BaseHTTPRequestHandler):
             return f
         # fallback to global tests for backward compatibility
         f = TESTS / f"{test_id}.json"
-        return f if f.exists() else None
+        if f.exists():
+            return f
+        # teachers may open any student's test (e.g. to classify its questions)
+        u = _read_users().get(user) or {}
+        if u.get("role") == "teacher":
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", str(test_id))[:80]
+            for d in USERS_DIR.glob(f"*/tests/{safe}.json"):
+                return d
+        return None
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -1401,6 +1831,44 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(info))
         elif path == "/api/tests":
             self._send(json.dumps(list_tests(user)))
+        elif path == "/api/wechat/login-url":
+            c = _wechat_creds()
+            if not c["appid"] or not c["secret"]:
+                self._send(json.dumps({"configured": False, "url": ""}))
+                return
+            from urllib.parse import quote
+            host = self.headers.get("Host", f"127.0.0.1:{PORT}")
+            base = os.environ.get("MOCKTEST_BASE_URL", f"http://{host}").rstrip("/")
+            redirect = f"{base}/wechat/callback"
+            st = _wechat_state_new()
+            url = ("https://open.weixin.qq.com/connect/qrconnect?appid=" + quote(c["appid"])
+                   + "&redirect_uri=" + quote(redirect, safe="")
+                   + "&response_type=code&scope=snsapi_login&state=" + st + "#wechat_redirect")
+            self._send(json.dumps({"configured": True, "url": url}))
+        elif path == "/wechat/callback":
+            from urllib.parse import parse_qs
+            q = parse_qs(self.path.partition("?")[2])
+            code = (q.get("code") or [""])[0]
+            st = (q.get("state") or [""])[0]
+            if not _wechat_state_take(st):
+                self._send(_wechat_done_page(False, "登录失败：state 校验失败，请回到登录页重试 (invalid state)"),
+                           "text/html; charset=utf-8", code=400)
+                return
+            try:
+                tok = _wechat_token(code)
+            except Exception:
+                tok = {"errmsg": "network error"}
+            openid = tok.get("openid")
+            if not openid:
+                self._send(_wechat_done_page(False, f"登录失败：{tok.get('errmsg', 'code exchange failed')}"),
+                           "text/html; charset=utf-8", code=502)
+                return
+            info = _wechat_userinfo(tok.get("access_token", ""), openid)
+            username = _wechat_find_or_create(openid, info)
+            sid = _make_session(username)
+            self._send(_wechat_done_page(True, "登录成功，请回到原页面继续 (logged in)"),
+                       "text/html; charset=utf-8",
+                       cookies=[self._cookie("session_id", sid, SESSION_DAYS * 86400)])
         elif path == "/api/banks":
             self._send(json.dumps(list_banks(user)))
         elif path == "/api/taxonomy":
@@ -1668,6 +2136,37 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_header("Content-Disposition", f'{disp}; filename="{name}"')
                         self.end_headers()
                         self.wfile.write(data)
+        elif m := re.match(r"^/api/class/([A-Za-z0-9_-]+)/docs$", path):
+            if not _class_member(m.group(1), user):
+                self._send('{"error": "class member required"}', code=403)
+            else:
+                docs = [d for d in _read_class_docs().values() if d.get("class") == m.group(1)]
+                docs.sort(key=lambda d: d.get("uploaded_at", ""), reverse=True)
+                self._send(json.dumps({"docs": docs}))
+        elif m := re.match(r"^/api/class/([A-Za-z0-9_-]+)/docs/([a-f0-9]+)/download$", path):
+            if not _class_member(m.group(1), user):
+                self._send('{"error": "class member required"}', code=403)
+            else:
+                doc = _read_class_docs().get(m.group(2))
+                if not doc or doc.get("class") != m.group(1):
+                    self._send('{"error": "not found"}', code=404)
+                else:
+                    f = _class_doc_file(doc)
+                    if not f.exists():
+                        self._send('{"error": "file missing"}', code=404)
+                    else:
+                        from urllib.parse import parse_qs, urlparse
+                        qs = parse_qs(urlparse(self.path).query)
+                        inline = qs.get("inline", [""])[0] == "1" and doc["ext"] in CLASS_DOC_VIEWABLE
+                        disp = "inline" if inline else "attachment"
+                        name = (doc.get("filename") or doc["title"]).replace("\\", "_").replace('"', "_")
+                        data = f.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", DOC_MIME.get(doc["ext"], "application/octet-stream"))
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Content-Disposition", f'{disp}; filename="{name}"')
+                        self.end_headers()
+                        self.wfile.write(data)
         elif path == "/api/stats":
             self._send(json.dumps(compute_stats(user)))
         elif m := re.match(r"^/api/test/([a-z0-9_]+)$", path):
@@ -1676,6 +2175,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(f.read_bytes())
             else:
                 self._send('{"error": "not found"}', code=404)
+        elif m := re.match(r"^/api/test/([a-z0-9_]+)/classify$", path):
+            tid = m.group(1)
+            self._send(json.dumps({"items": _load_classification(tid)}, ensure_ascii=False))
         elif path == "/api/worksheets":
             out = []
             if user and WORKSHEETS_DIR.exists():
@@ -1740,8 +2242,8 @@ class Handler(BaseHTTPRequestHandler):
             password = data.get("password") or ""
             users = _read_users()
             u = users.get(username)
-            if not u or not _verify_password(password, u["salt"], u["key"]):
-                self._send(json.dumps({"error": "invalid username or password"}), code=401)
+            if not u or "salt" not in u or not _verify_password(password, u["salt"], u["key"]):
+                self._send('{"error": "invalid username or password"}', code=401)
                 return
             sid = _make_session(username)
             self._send(json.dumps({"ok": True, "user": username}), cookies=[self._cookie("session_id", sid, SESSION_DAYS * 86400)])
@@ -1751,6 +2253,30 @@ class Handler(BaseHTTPRequestHandler):
             if sid:
                 _delete_session(sid)
             self._send(json.dumps({"ok": True}), cookies=[self._cookie("session_id", clear=True)])
+        elif m := re.match(r"^/api/test/([a-z0-9_]+)/classify$", path):
+            u = _read_users().get(user) or {}
+            if u.get("role", "student") != "teacher":
+                self._send('{"error": "teachers only"}', code=403)
+                return
+            data = self._read_body()
+            items = _clean_classification(data.get("items"))
+            _classification_file(m.group(1)).write_text(
+                json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+            self._send('{"ok": true}')
+        elif path == "/api/practice_similar":
+            if not user:
+                self._send('{"error": "login required"}', code=401)
+                return
+            data = self._read_body()
+            items = data.get("items")
+            if not isinstance(items, list) or not items:
+                self._send('{"error": "no items"}', code=400)
+                return
+            try:
+                ws = build_similar_test(user, items[:25])
+                self._send(json.dumps({"ok": True, "id": ws["id"]}))
+            except ValueError as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
         elif path == "/api/report":
             # "This question is broken": one JSONL row per report, guests allowed.
             try:
@@ -1803,6 +2329,7 @@ class Handler(BaseHTTPRequestHandler):
                     "total": data.get("total"),
                     "answered": data.get("answered", 0),
                     "duration_s": data.get("duration_s"),
+                    "details": _clean_details(data.get("details")),
                     "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "user": user,
                 }
@@ -2050,6 +2577,50 @@ class Handler(BaseHTTPRequestHandler):
                     users[user].pop("school", None)
                     _write_users(users)
                 self._send('{"ok": true}')
+        elif m := re.match(r"^/api/class/([A-Za-z0-9_-]+)/docs/upload$", path):
+            code = m.group(1)
+            if not user:
+                self._send('{"error": "login required"}', code=401)
+            elif not _class_member(code, user):
+                self._send('{"error": "class member required"}', code=403)
+            else:
+                try:
+                    parsed, err = _doc_json_ok(self._read_body())
+                    if err:
+                        self._send(json.dumps({"error": err}), code=400)
+                    else:
+                        title, raw_name, ext, blob = parsed
+                        doc_id = secrets.token_hex(8)
+                        doc = {"id": doc_id, "class": code, "title": title,
+                               "filename": raw_name, "ext": ext, "size": len(blob),
+                               "uploader": user,
+                               "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+                        CLASS_DOCS_DIR.mkdir(exist_ok=True)
+                        _class_doc_file(doc).write_bytes(blob)
+                        with _store_lock:
+                            docs = _read_class_docs()
+                            docs[doc_id] = doc
+                            _write_class_docs(docs)
+                        self._send(json.dumps({"ok": True, "id": doc_id}))
+                except Exception as e:
+                    self._send(json.dumps({"error": str(e)}), code=400)
+        elif m := re.match(r"^/api/class/([A-Za-z0-9_-]+)/docs/([a-f0-9]+)/delete$", path):
+            code, doc_id = m.group(1), m.group(2)
+            cls = _class_member(code, user)
+            doc = _read_class_docs().get(doc_id)
+            if not cls:
+                self._send('{"error": "class member required"}', code=403)
+            elif not doc or doc.get("class") != code:
+                self._send('{"error": "not found"}', code=404)
+            elif doc.get("uploader") != user and user != cls.get("teacher"):
+                self._send('{"error": "only the uploader or class teacher can delete"}', code=403)
+            else:
+                _class_doc_file(doc).unlink(missing_ok=True)
+                with _store_lock:
+                    docs = _read_class_docs()
+                    docs.pop(doc_id, None)
+                    _write_class_docs(docs)
+                self._send('{"ok": true}')
         elif path == "/api/school/docs/upload":
             if not user:
                 self._send('{"error": "login required"}', code=401)
@@ -2099,6 +2670,27 @@ class Handler(BaseHTTPRequestHandler):
                                     self._send(json.dumps({"ok": True, "id": doc_id}))
                         except Exception as e:
                             self._send(json.dumps({"error": str(e)}), code=400)
+        elif m := re.match(r"^/api/school/docs/([a-f0-9]+)/delete$", path):
+            if not user:
+                self._send('{"error": "login required"}', code=401)
+            else:
+                u = _read_users().get(user) or {}
+                doc = _read_school_docs().get(m.group(1))
+                _, norm = _user_school_entry(user)
+                can_delete = (
+                    u.get("role") == "teacher" and doc and norm
+                    and _doc_visible_to(doc, norm)
+                    and (doc.get("uploader") == user or _norm_school(doc.get("school")) == norm)
+                )
+                if not can_delete:
+                    self._send('{"error": "forbidden"}', code=403)
+                else:
+                    _doc_file(doc).unlink(missing_ok=True)
+                    with _store_lock:
+                        docs = _read_school_docs()
+                        docs.pop(m.group(1), None)
+                        _write_school_docs(docs)
+                    self._send('{"ok": true}')
         elif m := re.match(r"^/api/school/docs/([a-f0-9]+)/edit$", path):
             if not user:
                 self._send('{"error": "login required"}', code=401)

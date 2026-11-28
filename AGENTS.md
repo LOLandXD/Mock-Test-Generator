@@ -51,7 +51,7 @@ curl http://127.0.0.1:8020/api/banks     # 后端活着吗（200 且返回 ~25 �
 | `taxonomy/amc-v1.json` | AMC 考点分类体系：8 板块 / 86 考点 / 339 题型标签（共 433 节点），`classification` 只引它的 id，不复制词表 |
 | `classifier/` | 题库自动分类 + 难度评级（本地大模型），见 `classifier/README.md`、`classifier/SCHEMES.md` |
 | `scripts/` | 构建、启动、校验、迁移、导入脚本（每个都有 `.ps1/.bat/.sh` 三套或单份 Python） |
-| `scraper/` | 抓题流水线（AoPS wiki、官方 PDF），当前与实际 bank 之间有断链，见 §12 |
+| `scraper/` | 抓题流水线（AoPS wiki、官方 PDF），当前与实际 bank 之间有断链，见 §12。`shsid_crawler.py` 是只存在本地的学校课程爬虫（OpenSHSID 移植），**严禁提交进 git**：抓取文件落 `raw/shsid/`（同样 gitignore），仓库里不含它的任何代码、路由或界面 |
 | `competitions.yaml` | 竞赛注册表（分类、来源适配器、状态） |
 | `screenshots/` | **放截图的地方**，见 §11 |
 
@@ -155,22 +155,45 @@ GET  /api/reports   (own problem reports)
 GET  /api/generate/<slug>[/<round>]?v=<1|2>   GET /api/test/<id>   GET /figures/<file>
 GET  /api/practice  /api/classes  /api/class/<code>/reports  /api/schools  /api/school/docs
 GET  /api/pk  /api/pk/invites  /api/pk/<gid>  /api/chat/<user>  /api/worksheets
+GET  /api/school/docs  /api/class/<code>/docs   (LC 式资料区，见下)
+GET  /api/test/<id>/classify   (per-question teacher classification)
 POST /api/register /api/login /api/logout /api/result /api/practice /api/report
+POST /api/practice_similar   (wrong questions -> same-topic variant test)
 POST /api/friends/(request|accept|decline|remove)  /api/chat/<user>
-POST /api/class/create /api/class/join  /api/pk/(challenge|respond|start)
-POST /api/school/join /api/school/leave /api/school/docs/upload  /api/worksheet/generate
+POST /api/class/create /api/class/join  /api/class/<code>/docs/upload  /api/class/<code>/docs/<id>/delete
+POST /api/pk/(challenge|respond|start)
+POST /api/school/join /api/school/leave /api/school/docs/upload  /api/school/docs/<id>/delete  /api/worksheet/generate
+GET  /api/wechat/login-url   GET /wechat/callback   (微信扫码登录，见 §12；回调在 iframe 内同源跳转，父页轮询 /api/me)
 ```
 
 一切非 `/api/`、非 `/figures/` 的 GET 交给 `_serve_web()`：先找 `app/web/dist`，找不到再回退 `app/static`。
+
+## 5.1 LC 式资料区（school / class documents）
+
+仿 LinkedClassroom 的资料 tile：文件存 `school_docs/` 与 `class_docs/`（gitignored），
+元数据分别在 `school_docs.json` / `class_docs.json`。上传走 base64 JSON（25MB 上限，
+类型白名单 `DOC_MIME`）。
+
+- **School**（`/school` 页，侧栏 School tab）：**只有教师能上传**（后端强制）；本校学生
+  浏览/在线打开（pdf/png/jpg/txt/md `?inline=1`）/下载。未加入学校时页面提供 join。
+- **Class**（Classes 页每个班级卡片内的 Materials 区）：**师生都能上传**（成员校验
+  `_class_member`）；删除仅限上传者或任课教师。
+- 共享 UI 在 `components/Docs.tsx`（DocTiles 卡片网格 + DocUploadForm）。
 
 ## 6. 前端结构（`app/web/src/`）
 
 ```
 main.tsx / App.tsx            路由与全局 provider（Auth → I18n → Theme）
 routes/                       每个页面一个文件（Bank, MyTests, NewTest, TestRunner, Practice,
-                              Worksheet, Classes, Friends, Pk, Games, Stats, Whiteboard, Login…）
-routes/games/, routes/whiteboard/   游戏与白板的纯逻辑（engine.ts / data.ts / keys.ts）
+                              Worksheet, Classes, Friends, Pk, Stats, Whiteboard, Login,
+                              Analysis 模考分析报告, Mistakes 错题+同类题练习…）
+routes/whiteboard/            白板的纯逻辑（data.ts / keys.ts）
 components/Layout.tsx         侧栏 + 顶栏；components/icons.ts 是全站图标唯一来源
+components/AutoMath.tsx      全部数学渲染走这里（KaTeX auto-render）；配套 lib/latex.ts：
+                              sanitizeLatex（整串预处理）+ fixMathSpan（auto-render 的
+                              preProcess，逐 span 修复花括号/环境/\hline/丢分母等）+ MACROS
+                              （AoPS/Putnam 自定义宏）。**回归基准：`node scripts/latex_scan.mjs`
+                              必须 0 错误**（15 万+ 数学片段全库扫描，退改这条管线时先跑它）
 lib/api.ts                    唯一的 API 客户端，视图不要自己 fetch()
 lib/i18n.ts                   en + zh 全部文案（一个对象里两份）；lib/i18n-provider.tsx 提供 t()
 lib/theme.ts + theme-provider.tsx  light / dark / system，localStorage `mt_theme`
@@ -262,8 +285,19 @@ screenshots/
 - **v2 已回写，v1 没做**：`bank/v2/*.json` 的 2632 题已带 `classification` + `difficulty`
   （`scripts/apply_classification.py`，`--check` 可复验）；`bank/*.json`（v1，9272 题中的主体）
   仍未标注 —— 用户已决定 v1 弃用，不再跑。下一步：人工抽检 + 组卷时按考点/难度筛。
-- **逐题作答没采集**：`/api/result` 只存整卷聚合，没有逐题对错，所以 Elo / IRT 难度
-  （`classifier/SCHEMES.md` 方案 C/D）暂时算不了；要跑起来得先让前端上报 `items[]`。
+- **逐题作答已采集**（2026-11 起）：`/api/result` 接收 `details[]`（`{n, given, ok}`），
+  前端 TestRunner 在交卷时上报。基于它的功能：`/analysis` 模考分析报告
+  （成绩总览 / 分段得分 / 失分明细 / 能力画像 / 提分空间 / 趋势对比（本周 vs 上周、本月 vs 上月）+ 历次得分柱状图，见 `lib/analysis.ts`），，
+  `/mistakes` 错题本 + `POST /api/practice_similar`（按 classifier 考点找同主题变式组卷）。
+  考点解析优先级：教师手标（`/api/test/<id>/classify`，存 `tests/<id>.cls.json`）
+  > bank 内嵌 `classification.primary` 经 `/api/taxonomy` 翻译。Elo / IRT（方案 C/D）
+  的数据前提已满足，算法本身还没写。
+- **微信扫码登录已接好管线，但没有资质**：`/api/wechat/login-url` + `/wechat/callback` 走微信开放平台
+  “网站应用”扫码流程（stdlib urllib，零依赖）。凭据从环境变量 `WX_APPID`/`WX_APPSECRET` 或仓库根
+  `wechat.json`（gitignored）读；**没有资质时全部接口返回 `configured:false`，登录页显示“未配置”**。
+  首次扫码按 openid 自动注册 `wx_xxxxxxxx` 账号（无密码、不能密码登录，`salt` 字段缺省即拒绝），
+  之后扫码直接登录。redirect_uri 用 `MOCKTEST_BASE_URL` 或 Host 头推导，必须和开放平台登记的一致。
+  要上线需先在 open.weixin.qq.com 注册网站应用（需主体资质审核）。
 - `scraper/` 断链：`download_manager.py` / `ingest_server.py` 写 `raw/aops_wiki/<slug>.jsonl`，
   但所有 `build_*_banks.py` 只读 `raw/wikitext_problems.jsonl`，新抓的赛事进不了 bank。
 - `requirements.txt` 与实际不符（列了未使用的 Flask，缺 curl_cffi / pdfplumber / pypdf / playwright / pyyaml）。

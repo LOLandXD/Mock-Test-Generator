@@ -64,7 +64,7 @@ import { api, type PracticeLevelStats, type PracticeStats } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { useI18n } from '../lib/i18n'
 
-type Level = 'easy' | 'medium' | 'hard'
+type Level = 'easy' | 'medium' | 'hard' | 'custom'
 
 interface DrQ {
   q: string // may contain $...$ LaTeX
@@ -744,57 +744,172 @@ function genAseq(lv: Level): DrQ {
   return { q: `An arithmetic sequence starts at ${a1} with difference ${d}. Which term number equals ${target}?`, v: n }
 }
 
-const DRILLS: Record<string, { name: string; desc: string; icon: IconComponent; gen: (lv: Level) => DrQ }> = {
-  addsub: { name: 'drAddSub', desc: 'drAddSubDesc', icon: Plus, gen: genAddSub },
-  mul2: { name: 'drMul2', desc: 'drMul2Desc', icon: Asterisk, gen: genMul2 },
-  pemdas: { name: 'drPemdas', desc: 'drPemdasDesc', icon: Calculator, gen: genPemdas },
-  neg: { name: 'drNeg', desc: 'drNegDesc', icon: Minus, gen: genNeg },
-  absv: { name: 'drAbs', desc: 'drAbsDesc', icon: Ruler, gen: genAbs },
-  round: { name: 'drRound', desc: 'drRoundDesc', icon: Crosshair, gen: genRound },
-  base: { name: 'drBase', desc: 'drBaseDesc', icon: Binary, gen: genBase },
-  mult: { name: 'drMult', desc: 'drMultDesc', icon: X, gen: genMult },
-  div: { name: 'drDiv', desc: 'drDivDesc', icon: Divide, gen: genDiv },
-  mod: { name: 'drMod', desc: 'drModDesc', icon: Recycle, gen: genMod },
-  lastdig: { name: 'drLastDig', desc: 'drLastDigDesc', icon: Hash, gen: genLastdig },
-  fact: { name: 'drFact', desc: 'drFactDesc', icon: ListOrdered, gen: genFact },
-  frac: { name: 'drFrac', desc: 'drFracDesc', icon: Slash, gen: genFrac },
-  fdiv: { name: 'drFdiv', desc: 'drFdivDesc', icon: Divide, gen: genFdiv },
-  mixed: { name: 'drMixed', desc: 'drMixedDesc', icon: Layers, gen: genMixed },
-  dec: { name: 'drDec', desc: 'drDecDesc', icon: Dot, gen: genDec },
-  fdp: { name: 'drFdp', desc: 'drFdpDesc', icon: Repeat, gen: genFdp },
-  pct: { name: 'drPct', desc: 'drPctDesc', icon: Percent, gen: genPct },
-  pctchg: { name: 'drPctChg', desc: 'drPctChgDesc', icon: Activity, gen: genPctChg },
-  discount: { name: 'drDiscount', desc: 'drDiscountDesc', icon: Tag, gen: genDiscount },
-  interest: { name: 'drInterest', desc: 'drInterestDesc', icon: Landmark, gen: genInterest },
-  ratio: { name: 'drRatio', desc: 'drRatioDesc', icon: Scale, gen: genRatio },
-  pow: { name: 'drPow', desc: 'drPowDesc', icon: Superscript, gen: genPow },
-  cbrt: { name: 'drCbrt', desc: 'drCbrtDesc', icon: Radical, gen: genCbrt },
-  nexp: { name: 'drNexp', desc: 'drNexpDesc', icon: RotateCcw, gen: genNexp },
-  sci: { name: 'drSci', desc: 'drSciDesc', icon: Atom, gen: genSci },
-  log: { name: 'drLog', desc: 'drLogDesc', icon: LineChart, gen: genLog },
-  eq: { name: 'drEq', desc: 'drEqDesc', icon: Equal, gen: genEq },
-  parens: { name: 'drParens', desc: 'drParensDesc', icon: Brackets, gen: genParens },
-  slope: { name: 'drSlope', desc: 'drSlopeDesc', icon: TrendingUp, gen: genSlope },
-  line: { name: 'drLine', desc: 'drLineDesc', icon: Spline, gen: genLine },
-  distmid: { name: 'drDistmid', desc: 'drDistmidDesc', icon: MapPin, gen: genDistmid },
-  system: { name: 'drSystem', desc: 'drSystemDesc', icon: Blocks, gen: genSystem },
-  quad: { name: 'drQuad', desc: 'drQuadDesc', icon: Waves, gen: genQuad },
-  disc: { name: 'drDisc', desc: 'drDiscDesc', icon: CircleDot, gen: genDisc },
-  factor: { name: 'drFactor', desc: 'drFactorDesc', icon: Puzzle, gen: genFactor },
-  feval: { name: 'drFeval', desc: 'drFevalDesc', icon: FunctionSquare, gen: genFeval },
-  gcdlcm: { name: 'drGcdLcm', desc: 'drGcdLcmDesc', icon: Link2, gen: genGcdLcm },
-  pfactor: { name: 'drPfactor', desc: 'drPfactorDesc', icon: Hammer, gen: genPfactor },
-  perm: { name: 'drPerm', desc: 'drPermDesc', icon: Shuffle, gen: genPerm },
-  comb: { name: 'drComb', desc: 'drCombDesc', icon: Grid3x3, gen: genComb },
-  prob: { name: 'drProb', desc: 'drProbDesc', icon: Dices, gen: genProb },
-  dice: { name: 'drDice', desc: 'drDiceDesc', icon: Dice5, gen: genDice },
-  pyth: { name: 'drPyth', desc: 'drPythDesc', icon: Triangle, gen: genPyth },
-  tri: { name: 'drTri', desc: 'drTriDesc', icon: Compass, gen: genTri },
-  circle: { name: 'drCircle', desc: 'drCircleDesc', icon: Circle, gen: genCircle },
-  vol: { name: 'drVol', desc: 'drVolDesc', icon: Box, gen: genVol },
-  drt: { name: 'drDrt', desc: 'drDrtDesc', icon: Car, gen: genDrt },
-  avg: { name: 'drAvg', desc: 'drAvgDesc', icon: BarChart2, gen: genAvg },
-  aseq: { name: 'drAseq', desc: 'drAseqDesc', icon: MoveRight, gen: genAseq },
+// custom-range generators: user picks [lo, hi]; semantics are per-drill
+function cAddSub(lo: number, hi: number): DrQ {
+  const a = rnd(lo, hi)
+  const b = rnd(lo, hi)
+  if (Math.random() < 0.5) return { q: `${a} + ${b} = ?`, v: a + b }
+  const [x, y] = a >= b ? [a, b] : [b, a]
+  return { q: `${x} − ${y} = ?`, v: x - y }
+}
+
+function cMult(lo: number, hi: number): DrQ {
+  const a = rnd(lo, hi)
+  const b = rnd(lo, hi)
+  return { q: `${a} × ${b} = ?`, v: a * b }
+}
+
+function cDiv(lo: number, hi: number): DrQ {
+  const d = Math.max(2, rnd(lo, hi))
+  const qq = rnd(lo, hi)
+  return { q: `${d * qq} ÷ ${d} = ?`, v: qq }
+}
+
+function cMod(lo: number, hi: number): DrQ {
+  const d = Math.max(2, rnd(lo, hi))
+  const n = rnd(d + 1, d * 20)
+  return { q: `Remainder when ${n} is divided by ${d} = ?`, v: n % d }
+}
+
+function cPow(lo: number, hi: number): DrQ {
+  const a = rnd(lo, hi)
+  return { q: `${a}² = ?`, v: a * a }
+}
+
+function cNeg(lo: number, hi: number): DrQ {
+  const a = rnd(lo, hi)
+  const b = rnd(lo, hi)
+  return { q: `−${a} + ${b} = ?`, v: b - a }
+}
+
+function cPemdas(lo: number, hi: number): DrQ {
+  const a = rnd(lo, hi)
+  const b = rnd(lo, hi)
+  const c = rnd(2, 9)
+  return { q: `${a} + ${b} × ${c} = ?`, v: a + b * c }
+}
+
+function cAbs(lo: number, hi: number): DrQ {
+  const a = rnd(lo, hi)
+  const b = rnd(lo, hi)
+  return { q: `|${a} − ${b}| = ?`, v: Math.abs(a - b) }
+}
+
+function cAvg(lo: number, hi: number): DrQ {
+  const nums = Array.from({ length: 3 }, () => rnd(lo, hi))
+  return { q: `The average of ${nums.join(', ')} = ?`, v: nums.reduce((x, y) => x + y, 0) / 3 }
+}
+
+function cAseq(lo: number, hi: number): DrQ {
+  const a1 = rnd(lo, hi)
+  const d = rnd(Math.max(1, lo), hi)
+  const n = rnd(5, 15)
+  return { q: `An arithmetic sequence has first term ${a1} and common difference ${d}. Term #${n} = ?`, v: a1 + (n - 1) * d }
+}
+
+function cGcdLcm(lo: number, hi: number): DrQ {
+  const g = Math.max(2, rnd(lo, hi))
+  const a = g * rnd(2, 9)
+  const b = g * rnd(2, 9)
+  return Math.random() < 0.5
+    ? { q: `GCD of ${a} and ${b} = ?`, v: gcd(a, b) }
+    : { q: `LCM of ${a} and ${b} = ?`, v: (a * b) / gcd(a, b) }
+}
+
+const DRILL_CATS = [
+  'drCatArith',
+  'drCatFrac',
+  'drCatPct',
+  'drCatPow',
+  'drCatAlg',
+  'drCatNum',
+  'drCatCount',
+  'drCatProb',
+  'drCatGeo',
+  'drCatWord',
+] as const
+
+// Higher-level genres, aligned with the level-1 domains of taxonomy/amc-v1.json
+// (algebra / number_theory / combinatorics / probability / geometry / word_problems).
+const GENRES = [
+  'drGenAlgebra',
+  'drGenNumberTheory',
+  'drGenCombinatorics',
+  'drGenProbability',
+  'drGenGeometry',
+  'drGenWord',
+] as const
+
+const GENRE_CATS: Record<(typeof GENRES)[number], (typeof DRILL_CATS)[number][]> = {
+  drGenAlgebra: ['drCatArith', 'drCatFrac', 'drCatPow', 'drCatAlg'],
+  drGenNumberTheory: ['drCatNum'],
+  drGenCombinatorics: ['drCatCount'],
+  drGenProbability: ['drCatProb'],
+  drGenGeometry: ['drCatGeo'],
+  drGenWord: ['drCatPct', 'drCatWord'],
+}
+
+interface DrillDef {
+  name: string
+  desc: string
+  icon: IconComponent
+  gen: (lv: Level) => DrQ
+  cat: (typeof DRILL_CATS)[number]
+  custom?: (lo: number, hi: number) => DrQ
+  customDef?: [number, number]
+}
+
+const DRILLS: Record<string, DrillDef> = {
+  addsub: { name: 'drAddSub', desc: 'drAddSubDesc', icon: Plus, gen: genAddSub, cat: 'drCatArith', custom: cAddSub, customDef: [2, 50] },
+  mul2: { name: 'drMul2', desc: 'drMul2Desc', icon: Asterisk, gen: genMul2, cat: 'drCatArith', custom: cMult, customDef: [11, 99] },
+  pemdas: { name: 'drPemdas', desc: 'drPemdasDesc', icon: Calculator, gen: genPemdas, cat: 'drCatArith', custom: cPemdas, customDef: [2, 50] },
+  neg: { name: 'drNeg', desc: 'drNegDesc', icon: Minus, gen: genNeg, cat: 'drCatArith', custom: cNeg, customDef: [2, 50] },
+  absv: { name: 'drAbs', desc: 'drAbsDesc', icon: Ruler, gen: genAbs, cat: 'drCatArith', custom: cAbs, customDef: [2, 60] },
+  round: { name: 'drRound', desc: 'drRoundDesc', icon: Crosshair, gen: genRound, cat: 'drCatArith' },
+  base: { name: 'drBase', desc: 'drBaseDesc', icon: Binary, gen: genBase, cat: 'drCatArith' },
+  mult: { name: 'drMult', desc: 'drMultDesc', icon: X, gen: genMult, cat: 'drCatArith', custom: cMult, customDef: [2, 12] },
+  div: { name: 'drDiv', desc: 'drDivDesc', icon: Divide, gen: genDiv, cat: 'drCatArith', custom: cDiv, customDef: [2, 12] },
+  mod: { name: 'drMod', desc: 'drModDesc', icon: Recycle, gen: genMod, cat: 'drCatArith', custom: cMod, customDef: [3, 12] },
+  lastdig: { name: 'drLastDig', desc: 'drLastDigDesc', icon: Hash, gen: genLastdig, cat: 'drCatArith' },
+  fact: { name: 'drFact', desc: 'drFactDesc', icon: ListOrdered, gen: genFact, cat: 'drCatArith' },
+  frac: { name: 'drFrac', desc: 'drFracDesc', icon: Slash, gen: genFrac, cat: 'drCatFrac' },
+  fdiv: { name: 'drFdiv', desc: 'drFdivDesc', icon: Divide, gen: genFdiv, cat: 'drCatFrac' },
+  mixed: { name: 'drMixed', desc: 'drMixedDesc', icon: Layers, gen: genMixed, cat: 'drCatFrac' },
+  dec: { name: 'drDec', desc: 'drDecDesc', icon: Dot, gen: genDec, cat: 'drCatFrac' },
+  fdp: { name: 'drFdp', desc: 'drFdpDesc', icon: Repeat, gen: genFdp, cat: 'drCatFrac' },
+  pct: { name: 'drPct', desc: 'drPctDesc', icon: Percent, gen: genPct, cat: 'drCatPct' },
+  pctchg: { name: 'drPctChg', desc: 'drPctChgDesc', icon: Activity, gen: genPctChg, cat: 'drCatPct' },
+  discount: { name: 'drDiscount', desc: 'drDiscountDesc', icon: Tag, gen: genDiscount, cat: 'drCatPct' },
+  interest: { name: 'drInterest', desc: 'drInterestDesc', icon: Landmark, gen: genInterest, cat: 'drCatPct' },
+  ratio: { name: 'drRatio', desc: 'drRatioDesc', icon: Scale, gen: genRatio, cat: 'drCatPct' },
+  pow: { name: 'drPow', desc: 'drPowDesc', icon: Superscript, gen: genPow, cat: 'drCatPow', custom: cPow, customDef: [11, 99] },
+  cbrt: { name: 'drCbrt', desc: 'drCbrtDesc', icon: Radical, gen: genCbrt, cat: 'drCatPow' },
+  nexp: { name: 'drNexp', desc: 'drNexpDesc', icon: RotateCcw, gen: genNexp, cat: 'drCatPow' },
+  sci: { name: 'drSci', desc: 'drSciDesc', icon: Atom, gen: genSci, cat: 'drCatPow' },
+  log: { name: 'drLog', desc: 'drLogDesc', icon: LineChart, gen: genLog, cat: 'drCatPow' },
+  eq: { name: 'drEq', desc: 'drEqDesc', icon: Equal, gen: genEq, cat: 'drCatAlg' },
+  parens: { name: 'drParens', desc: 'drParensDesc', icon: Brackets, gen: genParens, cat: 'drCatAlg' },
+  slope: { name: 'drSlope', desc: 'drSlopeDesc', icon: TrendingUp, gen: genSlope, cat: 'drCatAlg' },
+  line: { name: 'drLine', desc: 'drLineDesc', icon: Spline, gen: genLine, cat: 'drCatAlg' },
+  distmid: { name: 'drDistmid', desc: 'drDistmidDesc', icon: MapPin, gen: genDistmid, cat: 'drCatAlg' },
+  system: { name: 'drSystem', desc: 'drSystemDesc', icon: Blocks, gen: genSystem, cat: 'drCatAlg' },
+  quad: { name: 'drQuad', desc: 'drQuadDesc', icon: Waves, gen: genQuad, cat: 'drCatAlg' },
+  disc: { name: 'drDisc', desc: 'drDiscDesc', icon: CircleDot, gen: genDisc, cat: 'drCatAlg' },
+  factor: { name: 'drFactor', desc: 'drFactorDesc', icon: Puzzle, gen: genFactor, cat: 'drCatAlg' },
+  feval: { name: 'drFeval', desc: 'drFevalDesc', icon: FunctionSquare, gen: genFeval, cat: 'drCatAlg' },
+  gcdlcm: { name: 'drGcdLcm', desc: 'drGcdLcmDesc', icon: Link2, gen: genGcdLcm, cat: 'drCatNum', custom: cGcdLcm, customDef: [2, 30] },
+  pfactor: { name: 'drPfactor', desc: 'drPfactorDesc', icon: Hammer, gen: genPfactor, cat: 'drCatNum' },
+  perm: { name: 'drPerm', desc: 'drPermDesc', icon: Shuffle, gen: genPerm, cat: 'drCatCount' },
+  comb: { name: 'drComb', desc: 'drCombDesc', icon: Grid3x3, gen: genComb, cat: 'drCatCount' },
+  prob: { name: 'drProb', desc: 'drProbDesc', icon: Dices, gen: genProb, cat: 'drCatProb' },
+  dice: { name: 'drDice', desc: 'drDiceDesc', icon: Dice5, gen: genDice, cat: 'drCatProb' },
+  pyth: { name: 'drPyth', desc: 'drPythDesc', icon: Triangle, gen: genPyth, cat: 'drCatGeo' },
+  tri: { name: 'drTri', desc: 'drTriDesc', icon: Compass, gen: genTri, cat: 'drCatGeo' },
+  circle: { name: 'drCircle', desc: 'drCircleDesc', icon: Circle, gen: genCircle, cat: 'drCatGeo' },
+  vol: { name: 'drVol', desc: 'drVolDesc', icon: Box, gen: genVol, cat: 'drCatGeo' },
+  drt: { name: 'drDrt', desc: 'drDrtDesc', icon: Car, gen: genDrt, cat: 'drCatWord' },
+  avg: { name: 'drAvg', desc: 'drAvgDesc', icon: BarChart2, gen: genAvg, cat: 'drCatWord', custom: cAvg, customDef: [5, 100] },
+  aseq: { name: 'drAseq', desc: 'drAseqDesc', icon: MoveRight, gen: genAseq, cat: 'drCatWord', custom: cAseq, customDef: [1, 50] },
 }
 
 function drMatch(given: string, rec: DrQ): boolean {
@@ -826,16 +941,24 @@ function loadLocal(): PracticeStats {
 function Runner({
   drill,
   level,
+  range,
   onDone,
   onExit,
 }: {
   drill: string
   level: Level
+  range?: [number, number]
   onDone: (r: RunResult) => void
   onExit: () => void
 }) {
   const { t } = useI18n()
-  const [qs] = useState<DrQ[]>(() => Array.from({ length: N_Q }, () => DRILLS[drill].gen(level)))
+  const [qs] = useState<DrQ[]>(() =>
+    Array.from({ length: N_Q }, () =>
+      level === 'custom' && range && DRILLS[drill].custom
+        ? DRILLS[drill].custom(range[0], range[1])
+        : DRILLS[drill].gen(level),
+    ),
+  )
   const [i, setI] = useState(0)
   const [correct, setCorrect] = useState(0)
   const [fb, setFb] = useState<{ ok: boolean; ans: string } | null>(null)
@@ -907,7 +1030,7 @@ function Runner({
     <section className="card dr-run">
       <div className="dr-meta">
         <span>
-          <DrillIc size={14} aria-hidden="true" /> {t(DRILLS[drill].name)} · {t(level)}
+          <DrillIc size={14} aria-hidden="true" /> {t(DRILLS[drill].name)} · {level === 'custom' && range ? `${range[0]}–${range[1]}` : t(level)}
         </span>
         <span>
           {i + 1} / {N_Q} · <Check size={13} aria-hidden="true" /> {correct} ·{' '}
@@ -969,8 +1092,12 @@ export function Practice() {
   const { t } = useI18n()
   const { user } = useAuth()
   const [stats, setStats] = useState<PracticeStats | null>(null)
-  const [run, setRun] = useState<{ drill: string; level: Level } | null>(null)
-  const [result, setResult] = useState<(RunResult & { drill: string; level: Level }) | null>(null)
+  const [run, setRun] = useState<{ drill: string; level: Level; range?: [number, number] } | null>(null)
+  const [result, setResult] = useState<(RunResult & { drill: string; level: Level; range?: [number, number] }) | null>(null)
+  const [customKey, setCustomKey] = useState<string | null>(null)
+  const [customLo, setCustomLo] = useState('')
+  const [customHi, setCustomHi] = useState('')
+  const [rangeErr, setRangeErr] = useState(false)
 
   useEffect(() => {
     if (!user) {
@@ -1004,14 +1131,37 @@ export function Practice() {
     const next: PracticeStats = { ...cur, [drill]: { ...cur[drill], [level]: rec } }
     setStats(next)
     localStorage.setItem('mt_practice', JSON.stringify(next))
-    if (user) {
+    if (user && level !== 'custom') {
       api
         .practiceSave({ drill, level, pct: r.pct, time_s: r.time_s, correct: r.correct, total: r.total })
         .then((d) => setStats(d.stats))
         .catch(() => {})
     }
-    setResult({ ...r, newBest, rec, drill, level })
+    setResult({ ...r, newBest, rec, drill, level, range: run?.range })
     setRun(null)
+  }
+
+  function startCustom(key: string) {
+    const lo = Math.floor(Number(customLo))
+    const hi = Math.floor(Number(customHi))
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < 0 || hi <= lo || hi > 1e9) {
+      setRangeErr(true)
+      return
+    }
+    setRangeErr(false)
+    setRun({ drill: key, level: 'custom', range: [lo, hi] })
+  }
+
+  function openCustom(key: string) {
+    setRangeErr(false)
+    if (customKey === key) {
+      setCustomKey(null)
+      return
+    }
+    const def = DRILLS[key].customDef ?? [1, 100]
+    setCustomKey(key)
+    setCustomLo(String(def[0]))
+    setCustomHi(String(def[1]))
   }
 
   if (run) {
@@ -1019,6 +1169,7 @@ export function Practice() {
       <Runner
         drill={run.drill}
         level={run.level}
+        range={run.range}
         onExit={() => setRun(null)}
         onDone={(r) => saveStats(run.drill, run.level, r)}
       />
@@ -1026,13 +1177,13 @@ export function Practice() {
   }
 
   if (result) {
-    const { drill, level } = result
+    const { drill, level, range } = result
     const DrillIc = DRILLS[drill].icon
     const Mood = result.pct >= 80 ? Trophy : result.pct >= 50 ? Dumbbell : BookOpen
     return (
       <section className="card dr-summary">
         <h3>
-          <DrillIc size={16} aria-hidden="true" /> {t(DRILLS[drill].name)} · {t(level)}
+          <DrillIc size={16} aria-hidden="true" /> {t(DRILLS[drill].name)} · {level === 'custom' && range ? `${range[0]}–${range[1]}` : t(level)}
         </h3>
         <div className={`dr-emoji${result.pct >= 50 ? ' good' : ''}`}>
           <Mood size={44} aria-hidden="true" />
@@ -1055,7 +1206,7 @@ export function Practice() {
           </p>
         )}
         <div className="dr-actions">
-          <button type="button" className="btn" onClick={() => { setResult(null); setRun({ drill, level }) }}>
+          <button type="button" className="btn" onClick={() => { setResult(null); setRun({ drill, level, range }) }}>
             <RotateCcw size={14} aria-hidden="true" /> {t('drAgain')}
           </button>
           <button type="button" className="btn ghost" onClick={() => setResult(null)}>
@@ -1073,34 +1224,94 @@ export function Practice() {
       {!stats ? (
         <p className="muted">{t('loading')}</p>
       ) : (
-        <div className="gen-grid">
-          {Object.entries(DRILLS).map(([key, d]) => {
-            const DIcon = d.icon
-            return (
-            <div key={key} data-drill={key} className="card compact">
-              <h3>
-                <DIcon size={15} aria-hidden="true" /> {t(d.name)}
-              </h3>
-              <p className="muted">{t(d.desc)}</p>
-              <div className="dr-levels">
-                {LEVELS.map((lv) => {
-                  const b = stats[key]?.[lv]
-                  let lbl = t(lv)
-                  if (b) {
-                    lbl += ` · ${b.best_pct}%`
-                    if (b.best_time != null) lbl += ` · ${fmtTime(Math.round(b.best_time))}`
-                  }
-                  return (
-                    <button key={lv} type="button" className="btn sm" onClick={() => setRun({ drill: key, level: lv })}>
-                      {lbl}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-            )
-          })}
-        </div>
+        GENRES.map((genre) => {
+          const cats = GENRE_CATS[genre].filter((cat) =>
+            Object.keys(DRILLS).some((k) => DRILLS[k].cat === cat),
+          )
+          if (!cats.length) return null
+          return (
+            <section key={genre} className="dr-genre">
+              <h3 className="dr-genre-head">{t(genre)}</h3>
+              {cats.map((cat) => {
+                const keys = Object.keys(DRILLS).filter((k) => DRILLS[k].cat === cat)
+                if (!keys.length) return null
+                return (
+                  <section key={cat} className="dr-cat">
+                    <h3 className="dr-cat-head">{t(cat)}</h3>
+                    <div className="gen-grid">
+                      {keys.map((key) => {
+                        const d = DRILLS[key]
+                        const DIcon = d.icon
+                        return (
+                          <div key={key} data-drill={key} className="card compact">
+                            <h3>
+                              <DIcon size={15} aria-hidden="true" /> {t(d.name)}
+                            </h3>
+                            <p className="muted">{t(d.desc)}</p>
+                            <div className="dr-levels">
+                              {LEVELS.map((lv) => {
+                                const b = stats[key]?.[lv]
+                                let lbl = t(lv)
+                                if (b) {
+                                  lbl += ` · ${b.best_pct}%`
+                                  if (b.best_time != null) lbl += ` · ${fmtTime(Math.round(b.best_time))}`
+                                }
+                                return (
+                                  <button key={lv} type="button" className="btn sm" onClick={() => setRun({ drill: key, level: lv })}>
+                                    {lbl}
+                                  </button>
+                                )
+                              })}
+                              {d.custom && (
+                                <button
+                                  type="button"
+                                  className={customKey === key ? 'btn sm' : 'btn sm ghost'}
+                                  onClick={() => openCustom(key)}
+                                >
+                                  {(() => {
+                                    const b = stats[key]?.custom
+                                    let lbl = t('custom')
+                                    if (b) {
+                                      lbl += ` · ${b.best_pct}%`
+                                      if (b.best_time != null) lbl += ` · ${fmtTime(Math.round(b.best_time))}`
+                                    }
+                                    return lbl
+                                  })()}
+                                </button>
+                              )}
+                            </div>
+                            {customKey === key && d.custom && (
+                              <div className="dr-custom">
+                                <label>{t('drFrom')}</label>
+                                <input
+                                  type="number"
+                                  value={customLo}
+                                  min={0}
+                                  onChange={(e) => setCustomLo(e.target.value)}
+                                />
+                                <label>{t('drTo')}</label>
+                                <input
+                                  type="number"
+                                  value={customHi}
+                                  min={0}
+                                  onChange={(e) => setCustomHi(e.target.value)}
+                                />
+                                <button type="button" className="btn sm" onClick={() => startCustom(key)}>
+                                  {t('drStart')}
+                                </button>
+                                {rangeErr && <span className="status err">{t('drRangeErr')}</span>}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </section>
+                )
+              })}
+            </section>
+          )
+        })
       )}
     </section>
   )

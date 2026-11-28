@@ -81,6 +81,12 @@ export interface Announcement {
   body?: string
 }
 
+export interface ResultDetail {
+  n: number
+  given: string
+  ok: boolean
+}
+
 export interface TestResult {
   test_id: string
   title: string
@@ -89,6 +95,7 @@ export interface TestResult {
   total: number
   answered: number
   duration_s?: number
+  details?: ResultDetail[]
   submitted_at: string
   user: string
 }
@@ -184,6 +191,35 @@ export interface ClassReport {
   answered: number
   duration_s?: number
   submitted_at: string
+}
+
+/** Shared shape of an uploaded document (school doc or class doc). */
+export interface DocLike {
+  id: string
+  title: string
+  filename: string
+  ext: string
+  size: number
+  uploader: string
+  uploaded_at: string
+}
+
+export interface SchoolDoc extends DocLike {
+  school: string
+  category: string
+  chapter: string
+}
+
+export interface ClassDoc extends DocLike {
+  class: string
+}
+
+export interface DocUploadBody {
+  title: string
+  filename: string
+  data_b64: string
+  category?: string
+  chapter?: string
 }
 
 /** Thrown for any non-2xx response; `status` mirrors the HTTP code, message is the server's `error`. */
@@ -353,6 +389,10 @@ export const api = {
     ),
   logout: () => post<{ ok: boolean }>('/api/logout'),
 
+  // WeChat scan-login (website app). configured=false until the admin sets
+  // WX_APPID/WX_APPSECRET on the server.
+  wechatLoginUrl: () => request<{ configured: boolean; url: string }>('/api/wechat/login-url'),
+
   // banks / tests / results
   banks: () => request<Bank[]>('/api/banks'),
   taxonomy: () => request<Taxonomy>('/api/taxonomy'),
@@ -395,7 +435,19 @@ export const api = {
     total: number
     answered: number
     duration_s: number
+    details?: ResultDetail[]
   }) => post<{ ok: boolean; guest?: boolean }>('/api/result', payload),
+
+  // question classification (teacher-authored: knowledge point, difficulty, key note)
+  classify: (testId: string) => request<{ items: Record<string, { kp?: string; diff?: number; note?: string }> }>(
+    `/api/test/${testId}/classify`,
+  ),
+  classifySave: (testId: string, items: Record<string, { kp?: string; diff?: number; note?: string }>) =>
+    post<{ ok: boolean }>(`/api/test/${testId}/classify`, { items }),
+
+  // build a practice test from the same banks at the positions you got wrong
+  practiceSimilar: (items: { test_id: string; n: number }[]) =>
+    post<{ ok: boolean; id: string }>('/api/practice_similar', { items }),
   announcements: () => request<{ announcements: Announcement[] }>('/api/announcements'),
 
   // friends / chat
@@ -428,6 +480,23 @@ export const api = {
   classCreate: (name: string, code: string) => post<{ ok: boolean; code: string }>('/api/class/create', { name, code }),
   classJoin: (code: string) => post<{ ok: boolean; name: string; school: string }>('/api/class/join', { code }),
   classReports: (code: string) => request<{ reports: ClassReport[] }>(`/api/class/${code}/reports`),
+
+  // school documents (LC-style: teachers upload, whole school reads/downloads)
+  schools: () => request<{ schools: string[] }>('/api/schools'),
+  schoolJoin: (school: string) => post<{ ok: boolean }>('/api/school/join', { school }),
+  schoolLeave: () => post<{ ok: boolean }>('/api/school/leave'),
+  schoolDocs: (category = '') =>
+    request<{ categories: string[]; docs: SchoolDoc[] }>(
+      `/api/school/docs${category ? `?category=${encodeURIComponent(category)}` : ''}`,
+    ),
+  schoolDocUpload: (body: DocUploadBody) => post<{ ok: boolean; id: string }>('/api/school/docs/upload', body),
+  schoolDocDelete: (id: string) => post<{ ok: boolean }>(`/api/school/docs/${id}/delete`),
+
+  // class documents (LC-style: any member — student or teacher — can upload)
+  classDocs: (code: string) => request<{ docs: ClassDoc[] }>(`/api/class/${code}/docs`),
+  classDocUpload: (code: string, body: DocUploadBody) =>
+    post<{ ok: boolean; id: string }>(`/api/class/${code}/docs/upload`, body),
+  classDocDelete: (code: string, id: string) => post<{ ok: boolean }>(`/api/class/${code}/docs/${id}/delete`),
 
   // worksheets (upload a txt/md/json file -> printable worksheet)
   worksheetGenerate: (body: { filename: string; data_b64: string }) =>
