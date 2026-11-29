@@ -27,6 +27,18 @@ pwsh scripts/watch.ps1                   # 改了前端不想开 dev server 时�
 端口：默认 **8020**，用环境变量 `MOCKTEST_PORT` 覆盖。改端口只改 `app/server.py:40` 的默认值即可——
 `app/web/vite.config.ts`、三套 `scripts/start.*` 都从同一个环境变量读，别再各处硬编码。
 
+开发时（推荐）：热重载 + 自动构建
+
+```powershell
+python scripts/dev.py        # 或 scripts\dev.bat
+```
+
+它把 `app/server.py` 当子进程跑：`app/**/*.py` 变了就重启后端（约 1 秒），
+`app/web/src/**`（以及 `vite.config.ts` / `package.json` / `index.html`）变了就跑 `npm run build`
+（防抖 1.5 秒、单飞，构建期间不会重复触发）。状态写进 `dev_state.json`（gitignored），
+管理面板的「构建与版本」卡片读它。可选参数：`--no-build`、`--no-reload`、`--port 8030`。
+不开它也能正常跑，只是没有自动重启、面板上会显示「热重载 未开启」。
+
 常见一次性自检：
 
 ```powershell
@@ -140,7 +152,131 @@ python scripts/validate_paper.py <paper> --upgrade --mark-pending     # 升级�
   登录用户可用 `GET /api/reports?mine=1` 回看自己的上报；原因码必须与 `server.py` 的
   `REPORT_REASONS` 和 `ReportIssue.tsx` 的 `REASONS` 三处同步。
 
-## 5. 后端结构（`app/server.py`，约 1800 行）
+### 4.5 掌握度与 rating（`/stats`）
+
+- 数据来源：`POST /api/result` 除整卷聚合外，还存**逐题结果** `items[]`
+  （`{n, qid, topic, level, type, correct}`；服务端 `_clean_items()` 只留这几个字段并截断，单卷上限 300 条）。
+  做题页提交时自动带上。**旧试卷没有 items，补不回来** —— 只能靠新做的卷子积累。
+- 计算全在 `app/mastery.py`（纯标准库，`server.py` 直接 import），接口 `GET /api/mastery`（需登录，未登录 401）。
+- 模型三件事：
+  1. **衰减**：每条作答权重 `0.85 ** 跨过的月份数`（按月界算），即每月 1 日全部历史作答 ×0.85，一年后约 0.14。
+  2. **正确率**：Beta(2,2) 收缩 —— `(答对权重 + 2) / (总权重 + 4)`，所以“1 题答对”读作 75% 而不是 100%。
+  3. **rating**：Rasch/logistic，`P(答对) = sigmoid(theta - b)`，`b = (level - 20) / 6`；
+     `theta` 用 N(0,1) 先验做加权 MLE（Newton），再换回 1–60 刻度（`level = 20 + 6θ`）并给 95% 区间；
+     带难度的作答少于 3 条时 `rating: null`。
+- 聚合口径（细 → 粗）：
+  - 细格 = `(考点 topic, 难度桶)`，桶为 1–5 / 6–10 / 11–15 / 16–20 / 21–60；
+  - 考点掌握度 = 其细格按题量加权平均；板块（第一层 domain）掌握度 = 其考点按题量加权平均；
+  - 顶层 `rating` 用全部带难度题的原始作答重算（不经过上面的平均），所以两者不会互相污染。
+- 返回：`{model, totals, rating, domains[{id,en,zh,mastery,accuracy,n,level,band,topics[{...,cells}]}], buckets, weakest}`。
+- 前端 `routes/Stats.tsx`：顶部 rating（**两位小数**）+ band + 区间 + 题数/正确率/套数；主面板左半是
+  难度分段筛选（全部 / 每个桶，按钮上带该桶整体掌握度）+ **第一层 8 个板块的雷达图**（中心显示当前
+  筛选档的整体掌握度），右半是同一筛选下的**精确数值表**（板块 / 掌握度条+% / 正确率 / 题量）；
+  下面按难度 5 条、最薄弱 5 个细格；二级及以下的考点**不在面板上铺开**（数量太多），旧版汇总折叠在底部。
+- 调参都在 `app/mastery.py` 顶部常量：`DECAY`、`PRIOR_WINS/PRIOR_LOSSES`、`BUCKETS`、`ANCHOR`、
+  `LEVELS_PER_LOGIT`、`THETA_PRIOR_SD`、`DOMAIN_PRIOR_SD`、`MIN_RATING_ITEMS`。
+- **造测试数据**（不用真的做卷子）：`python scripts/simulate_practice.py --user test --tests 12 --accuracy 0.55 --months 6`
+  往 `users/<user>/results.jsonl` 追加与 `/api/result` 同构的行（含 `items[]`）。模拟一个 Rasch 学生：
+  `P(对) = sigmoid(θ + 板块偏移 − (level−20)/6)`，θ 按 `--accuracy` 反解，所以**预期正确率就是你给的值**；
+  `--months` 把作答摊到过去 N 个月（检验衰减），`--spread` 制造板块强弱差（让"最薄弱"有东西可看），
+  `--seed` 可复现。`--reset` 只删 `sim_` 开头的行，`--purge` 清空该账号全部结果，
+  `--show` / `--show-only` 直接打印模型读数（不写盘）。
+
+### 4.6 图片转试卷（photo → paper v1.1）
+
+- 两个远程模型（都不在仓库里，env 可覆盖）：
+  - **OCR**：`OCR_BASE_URL`（默认 `http://192.168.2.185:8000/v1`），模型 `unlimited-ocr-2`，上下文 32768。
+    请求形状：`content` 里**图在前**（`image_url` 的 data URI），后面跟一条 `text: "Multi page parsing."`。
+    返回块语法 `<BLOCK><类型>(<LEVELn>)?[x0,y0,x1,y1]<FORK>内容`，类型 `title` / `text` / `image`；
+    **坐标是各轴独立拉伸到 997 的方框**，换算 `像素 = round(coord / 997 * 边长)`（常量 `OCR_CANVAS`）。
+  - **结构化**：`STRUCT_BASE_URL`（默认 `http://192.168.2.198:7863/v1`）+ `STRUCT_API_KEY` + `STRUCT_MODEL=global:hy4flash-free`，
+    把 OCR 块整理成题目 JSON（合并断句、按编号切题、拆选项、读 Answer Key、图块挂到相邻题），**禁止改写题目内容**。
+- 代码：`app/photo_import.py`（纯标准库：OCR 调用、块解析、正则兜底结构化、LLM 结构化、Answer Key 回填、
+  坐标换算、PNG 裁剪——手写 PNG 编解码，8bit 非隔行，与 PIL 像素级一致）；CLI `scripts/photo_to_paper.py`。
+- 用法：`python scripts/photo_to_paper.py page.png --out out/paper.json --check`
+  （`--no-llm` 只用正则、`--dump-blocks` 看 OCR 块、`--no-figures` 不裁图、`--llm-base/--llm-key/--llm-model` 换模型）。
+- 实测：A4 300dpi 15 题页 → prompt ~908 / completion ~1176 / 65 秒，`validate: 0 error 0 warning`；
+  1240×1650 含图页 → 图框 `350x278`、`sha256` 写进 JSON。
+- 限制：只认「编号开头的题」（`1.` / `2)`），多栏、手写、斜拍、跨页未验证；Answer Key 是唯一答案来源
+  （页面上没有 key 就 `answer: null`，校验会报 `choice-answer`）。
+- 网页端：侧栏 **Photo**（`/photo`，`routes/Photo.tsx`）——**分两段调用**，页面右边实时显示模型看到了什么：
+  1. `POST /api/photo/ocr`（body `{filename, data_b64}`）→ 只跑 OCR，返回
+     `{ok, id, width, height, ms, count, raw, blocks:[{page,kind,level,bbox,text}]}`，
+     并把原图存成 `worksheets/photo/<id>.orig`、块存成 `<id>.ocr.json`（**gitignored**）。
+  2. `POST /api/photo/structure`（body `{id, use_llm}`）→ 用已存的块做结构化 + 裁图，返回
+     `{ok, id, ms, paper, errors, warnings, problems}`，落 `<id>.json` + `<id>/*.png`。
+  - 页面右栏三页签：**块**（kind/bbox/文本，OCR 一返回就出现）、**原始输出**（模型原文）、**试卷 JSON**；
+    左栏是图片 + 进度（OCR → 整理）+「用这些块重新整理」按钮（换个 use_llm 重跑不用重新 OCR）。
+  - `POST /api/photo/import` 仍保留（两段连跑，CLI/脚本用），响应额外带 `ocr` 字段。
+  - 图走 `GET /api/photo/figure/<id>/<file>.png`，`GET /api/photo/paper/<id>` 可重新取回。
+  **注意**：存盘 JSON 里 `figure.src` 是相对路径 `<id>/q01.png`（校验器按 paper 所在目录解析），
+  只有 API 响应副本才改写成 `/api/photo/figure/...`。
+- 表格：OCR 会把表格吐成 `<table>xf(x)03254769</table>`（单元格无分隔符），`STRUCT_PROMPT` 要求模型
+  重建成合法 HTML 表格（`<tr><th>` 表头 + `<tr><td>` 数据行），前端 `.ph-stem table` 有边框样式。
+  正则兜底路径不会重建表格，只保留原标签。
+- 一次一张图；多页/整本、人工校对页还没做。
+
+### 4.7 管理面板（批量账号，`/admin`）
+
+专门给「比赛功能测试」造数据用：一次建几十个号、批量清空、快速切换身份。
+
+- **权限**：`users.json` 里 `role == "admin"` 才能进。提权用命令行（不通过网页，避免线上提权入口）：
+  ```powershell
+  python scripts/admin_cli.py list                 # 看所有账号
+  python scripts/admin_cli.py promote <user>       # 提为管理员
+  python scripts/admin_cli.py demote <user>        # 降回学生
+  python scripts/admin_cli.py create <user> <pwd> [role]
+  ```
+  侧栏的「管理」标签只在 `role === "admin"` 时出现（`Layout.tsx` 的 `adminOnly`）。
+- **接口**（全部 403 拦非管理员；body 都是 JSON）：
+  - `GET /api/admin/users?q=&role=&class=&limit=&offset=` → `{total, users:[{username, role, school,
+    created_at, classes, tests, results}], classes:[{code, name, teacher, count}]}`。
+  - `POST /api/admin/users` → 批量建号 `{prefix, start, count, digits, password, role, school, class_code}`，
+    名字形如 `cmp001`；已存在的跳过（幂等，可反复跑）；`class_code` 存在时顺手把新号加进班级。
+  - `POST /api/admin/user/update` → `{user, password?, role?, school?, class_code?}`（改密 / 改角色 / 转班）。
+  - `POST /api/admin/users/delete` → `{names[], purge}`（`purge: true` 连 `users/<name>/` 一起删）。
+  - `POST /api/admin/users/reset` → `{names[]}` 只清试卷与成绩记录，账号保留（比赛前重置）。
+  - `POST /api/admin/impersonate` → `{user}`，**服务端直接把 session cookie 换成目标账号**，响应带
+    `back`（管理员自己的 sid）；前端把它存进 `sessionStorage['mt_admin_sid']`，
+    `POST /api/admin/impersonate/back {sid}` 换回来，顶部会出现「切回管理员」提示条。
+- **构建与版本卡片**（面板顶部，每 5 秒轮询、构建中 1.2 秒）：git HEAD（短 hash + 提交时间 + subject +
+  分支 + 已修改/未跟踪文件数）、当前服务进程（pid / 端口 / 运行时长 / **代码是否比进程新**）、
+  热重载状态（读 `dev_state.json`，没开 `scripts/dev.py` 时显示未开启）、前端产物
+  （上次构建时间、耗时、成功与否、**源码是否比产物新**）。
+  - `GET /api/admin/build` → `{now, git, server, web, dev}`，由 `app/devtools.py` 组装。
+  - `POST /api/admin/build/rebuild` → 后台线程跑 `npm run build` 立即返回，结果写
+    `app/web/dist/.build-stamp.json`，面板轮询即可看到进度。卡片上的「重新构建前端」按钮就是它。
+  - 注意 npm 必须用 `[COMSPEC, "/c", "npm", "run", "build"]` 这种形式调用：传带引号的
+    `"npm.cmd"` 会让 cmd 用空的 `%~dp0` 解析 shim，报
+    `Cannot find module ...\app\web\node_modules\npm\bin\npm-cli.js`。
+- 删号会同时删掉 sessions、从所有班级的 `students` 里移除。
+- `users.json` / `sessions.json` / `classes.json` 都是 gitignored 的运行时数据，改坏了从 git 里恢复不了。
+
+### 4.8 比赛（OI 式，`/contests`）
+
+管理员建赛 → 发布 → 参赛者取卷盲跑 → 提交（服务端判分）→ 实时排行榜。
+
+- 存储：`contests/<cid>.json`（比赛定义 + 冻结的试卷）与 `contests/<cid>.subs.jsonl`（每次提交），
+  整个 `contests/` 已 gitignore。
+- 配置项：`mode`（solo / team）、`visibility`（public / private）、`submissions`（single / multiple）、
+  `slug` + `round` + `version`（从题库选卷）、`duration_min`、`start_at` / `end_at`、`team_size`。
+- 发布时才真正组卷（`generate_test(..., save=False)`），试卷冻结进 contest JSON，**不污染受控 `tests/`**。
+- 取卷走 `contest_paper_view()`，**剔除 `answer` / `solution`**；已结束或单次提交已交过时只回分数，
+  不回逐题对错（否则等于发答案）。
+- 提交由服务端 `_grade_answer()` 判分（不信任前端），同时写一条普通 result 进
+  `users/<u>/results.jsonl`（`test_id = "contest_<cid>"`，带 `items`）⇒ **自动算进 rating 与掌握度**。
+- 排行榜：solo 每人取最好一次（分数高优先、同分时长短优先）；team 按队伍累加成员最好成绩。
+  前端每 5 秒轮询 `/api/contest/<id>/leaderboard`。
+- 榜单是 **OI 式 RankList**：`Rank | User | Nick | Solved | Mark | A B C …`，每题一格，
+  绿 = 通过（`ac`）、红 = 答错（`wa`）、灰 = 未作答（`none`），格子里写该题分值。
+  格子状态取自**该选手最好的那一次提交**，所以每行绿格分值之和 == 该行 Mark（改这块时别破坏这个不变量）。
+  每题状态由 `contest_submit` 写进 `items[].answered`，`contest_leaderboard()` 汇总成
+  `rows[].problems[]` 与 `columns[]`；题目多于一屏时 `.oi-wrap` 横向滚动，`ct-cols-wide` 让榜单占满整行。
+- 接口：`GET /api/contests`、`GET /api/contest/<id>[/leaderboard|/paper]`；
+  `POST /api/contest/create`（admin）、`POST /api/contest/<id>/(publish|close|delete|update|invite|teams)`（admin）、
+  `POST /api/contest/<id>/(join|submit)`（登录用户）。
+
+## 5. 后端结构（`app/server.py`，约 3300 行）
 
 顺序：常量（`COMP_META` 竞赛元数据、`ROUND_PATTERNS`、`DEFAULT_POINTS`）→ 认证 → 在线状态 →
 friends/chat → PK → 班级 → 学校文档 → worksheet 解析 → 题目筛选（`is_eligible`、`round_allows_proofs`、
@@ -150,7 +286,7 @@ friends/chat → PK → 班级 → 学校文档 → worksheet 解析 → 题目�
 主要路由：
 
 ```
-GET  /api/me /api/tests /api/banks /api/taxonomy /api/questions /api/results /api/stats /api/announcements /api/friends
+GET  /api/me /api/tests /api/banks /api/taxonomy /api/questions /api/results /api/stats /api/mastery /api/announcements /api/friends
 GET  /api/reports   (own problem reports)
 GET  /api/generate/<slug>[/<round>]?v=<1|2>   GET /api/test/<id>   GET /figures/<file>
 GET  /api/practice  /api/classes  /api/class/<code>/reports  /api/schools  /api/school/docs
@@ -164,6 +300,13 @@ POST /api/class/create /api/class/join  /api/class/<code>/docs/upload  /api/clas
 POST /api/pk/(challenge|respond|start)
 POST /api/school/join /api/school/leave /api/school/docs/upload  /api/school/docs/<id>/delete  /api/worksheet/generate
 GET  /api/wechat/login-url   GET /wechat/callback   (微信扫码登录，见 §12；回调在 iframe 内同源跳转，父页轮询 /api/me)
+POST /api/class/create /api/class/join  /api/pk/(challenge|respond|start)
+POST /api/school/join /api/school/leave /api/school/docs/upload  /api/worksheet/generate
+GET  /api/contests /api/contest/<id>[/leaderboard|/paper]   (see §4.8)
+GET  /api/admin/users /api/admin/build         (admin only, see §4.7)
+POST /api/admin/users /api/admin/user/update /api/admin/users/delete /api/admin/users/reset
+POST /api/admin/impersonate /api/admin/impersonate/back /api/admin/build/rebuild
+POST /api/contest/create /api/contest/<id>/(publish|close|delete|update|invite|teams|join|submit)
 ```
 
 一切非 `/api/`、非 `/figures/` 的 GET 交给 `_serve_web()`：先找 `app/web/dist`，找不到再回退 `app/static`。
@@ -298,6 +441,9 @@ screenshots/
   首次扫码按 openid 自动注册 `wx_xxxxxxxx` 账号（无密码、不能密码登录，`salt` 字段缺省即拒绝），
   之后扫码直接登录。redirect_uri 用 `MOCKTEST_BASE_URL` 或 Host 头推导，必须和开放平台登记的一致。
   要上线需先在 open.weixin.qq.com 注册网站应用（需主体资质审核）。
+- **逐题作答已采集**（2026-11 起）：`/api/result` 除整卷聚合外存 `items[]`（见 §4.5），
+  Elo / IRT 难度（`classifier/SCHEMES.md` 方案 C/D）所需的数据已经在积累。
+  但**历史试卷没有 items，补不回来** —— 老账号的掌握度只能从新做的卷子开始算。
 - `scraper/` 断链：`download_manager.py` / `ingest_server.py` 写 `raw/aops_wiki/<slug>.jsonl`，
   但所有 `build_*_banks.py` 只读 `raw/wikitext_problems.jsonl`，新抓的赛事进不了 bank。
 - `requirements.txt` 与实际不符（列了未使用的 Flask，缺 curl_cffi / pdfplumber / pypdf / playwright / pyyaml）。

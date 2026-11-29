@@ -7,6 +7,7 @@ import { Placeholder } from './routes/Placeholder'
 // Routes are lazy-loaded so the heavy KaTeX/Whiteboard code only ships when visited.
 const NewTest = lazy(() => import('./routes/NewTest').then((m) => ({ default: m.NewTest })))
 const Worksheet = lazy(() => import('./routes/Worksheet').then((m) => ({ default: m.Worksheet })))
+const Photo = lazy(() => import('./routes/Photo').then((m) => ({ default: m.Photo })))
 const Practice = lazy(() => import('./routes/Practice').then((m) => ({ default: m.Practice })))
 const MyTests = lazy(() => import('./routes/MyTests').then((m) => ({ default: m.MyTests })))
 const TestRunner = lazy(() => import('./routes/TestRunner').then((m) => ({ default: m.TestRunner })))
@@ -19,6 +20,12 @@ const Friends = lazy(() => import('./routes/Friends').then((m) => ({ default: m.
 const Pk = lazy(() => import('./routes/Pk').then((m) => ({ default: m.Pk })))
 const Classes = lazy(() => import('./routes/Classes').then((m) => ({ default: m.Classes })))
 const School = lazy(() => import('./routes/School').then((m) => ({ default: m.School })))
+const Admin = lazy(() => import('./routes/Admin').then((m) => ({ default: m.Admin })))
+const Contests = lazy(() => import('./routes/Contests').then((m) => ({ default: m.Contests })))
+const ContestDetail = lazy(() =>
+  import('./routes/ContestDetail').then((m) => ({ default: m.ContestDetail })),
+)
+const ContestRun = lazy(() => import('./routes/ContestRun').then((m) => ({ default: m.ContestRun })))
 const Login = lazy(() => import('./routes/Login').then((m) => ({ default: m.Login })))
 
 export default function App() {
@@ -27,6 +34,7 @@ export default function App() {
       <Route element={<Layout />}>
         <Route index element={<NewTest />} />
         <Route path="worksheet" element={<Worksheet />} />
+        <Route path="photo" element={<Photo />} />
         <Route path="practice" element={<Practice />} />
         <Route path="tests" element={<MyTests />} />
         <Route path="stats" element={<Stats />} />
@@ -70,6 +78,24 @@ export default function App() {
           element={
             <RequireAuth>
               <School />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="admin"
+          element={
+            <RequireAuth>
+              <Admin />
+            </RequireAuth>
+          }
+        />
+        <Route path="contests" element={<Contests />} />
+        <Route path="contests/:id" element={<ContestDetail />} />
+        <Route
+          path="contests/:id/run"
+          element={
+            <RequireAuth>
+              <ContestRun />
             </RequireAuth>
           }
         />

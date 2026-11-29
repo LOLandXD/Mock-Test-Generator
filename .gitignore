@@ -56,3 +56,6 @@ wechat.json
 # class/school document stores (uploaded files, runtime data)
 class_docs/
 class_docs.json
+contests/
+
+dev_state.json

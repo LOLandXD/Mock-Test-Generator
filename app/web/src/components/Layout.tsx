@@ -1,5 +1,6 @@
-import { Suspense, type ReactNode } from 'react'
+import { Suspense, useEffect, useState, type ReactNode } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
+import { api } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { useI18n } from '../lib/i18n'
 import { useTheme } from '../lib/theme'
@@ -7,6 +8,7 @@ import { RouteFallback } from './RouteFallback'
 import {
   BarChart2,
   BookOpen,
+  Camera,
   Edit3,
   FileText,
   Folder,
@@ -15,10 +17,12 @@ import {
   Moon,
   PlusSquare,
   School,
+  Shield,
   Sun,
   Swords,
   Target,
   TrendingUp,
+  Trophy,
   Users,
   XCircle,
 } from './icons'
@@ -30,11 +34,14 @@ interface Tab {
   end?: boolean
   /** Hidden until signed in (mirrors the legacy tab bar). */
   authOnly?: boolean
+  /** Only shown to role == "admin" (batch account tooling). */
+  adminOnly?: boolean
 }
 
 const tabs: Tab[] = [
   { to: '/', labelKey: 'tabNew', icon: <PlusSquare size={18} />, end: true },
   { to: '/worksheet', labelKey: 'tabWorksheet', icon: <BookOpen size={18} /> },
+  { to: '/photo', labelKey: 'tabPhoto', icon: <Camera size={18} /> },
   { to: '/practice', labelKey: 'tabPractice', icon: <Target size={18} /> },
   { to: '/tests', labelKey: 'tabTests', icon: <FileText size={18} /> },
   { to: '/stats', labelKey: 'tabStats', icon: <BarChart2 size={18} /> },
@@ -46,17 +53,51 @@ const tabs: Tab[] = [
   { to: '/pk', labelKey: 'tabPK', icon: <Swords size={18} />, authOnly: true },
   { to: '/classes', labelKey: 'tabClasses', icon: <School size={18} />, authOnly: true },
   { to: '/school', labelKey: 'tabSchool', icon: <BookOpen size={18} />, authOnly: true },
+  { to: '/contests', labelKey: 'tabContests', icon: <Trophy size={18} /> },
+  { to: '/admin', labelKey: 'tabAdmin', icon: <Shield size={18} />, authOnly: true, adminOnly: true },
 ]
 
 export function Layout() {
   const { t, lang, setLang } = useI18n()
-  const { user, ready, logout } = useAuth()
+  const { user, role, ready, logout } = useAuth()
   const { theme, toggle: toggleTheme } = useTheme()
-  const visible = tabs.filter((tab) => !tab.authOnly || user)
+  const visible = tabs.filter(
+    (tab) => (!tab.authOnly || user) && (!tab.adminOnly || role === 'admin'),
+  )
   const themeLabel = t(theme === 'dark' ? 'themeToLight' : 'themeToDark')
+  const [adminBack, setAdminBack] = useState<string | null>(null)
+  const [backBusy, setBackBusy] = useState(false)
+
+  useEffect(() => {
+    setAdminBack(role === 'admin' ? null : sessionStorage.getItem('mt_admin_sid'))
+  }, [role])
+
+  async function backToAdmin() {
+    if (!adminBack) return
+    setBackBusy(true)
+    try {
+      await api.adminImpersonateBack(adminBack)
+      sessionStorage.removeItem('mt_admin_sid')
+      window.location.href = '/admin'
+    } catch {
+      sessionStorage.removeItem('mt_admin_sid')
+      setAdminBack(null)
+      setBackBusy(false)
+    }
+  }
 
   return (
     <>
+      {adminBack && user && (
+        <div className="imp-bar">
+          <span>
+            {t('admImpersonating')} <b>{user}</b>
+          </span>
+          <button type="button" className="btn ghost" onClick={backToAdmin} disabled={backBusy}>
+            <Shield size={14} /> {t('admBackToAdmin')}
+          </button>
+        </div>
+      )}
       <header className="top">
         <div className="container" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <div>

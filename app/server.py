@@ -14,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -25,6 +26,8 @@ sys_path = str(Path(__file__).resolve().parent)
 if sys_path not in os.sys.path:
     os.sys.path.insert(0, sys_path)
 from latex_wrap import wrap_bare_math
+import devtools
+import mastery
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / "tests"
@@ -55,6 +58,25 @@ SESSIONS_FILE = ROOT / "sessions.json"
 SESSION_DAYS = 7
 # Default 8020 (8000 is commonly taken by other local dev servers); override with MOCKTEST_PORT.
 PORT = int(os.environ.get("MOCKTEST_PORT", "8020"))
+
+# Process identity, shown in the admin panel ("build / version" card) and used to
+# tell whether the running process is older than the code on disk (i.e. it needs
+# a restart -- `scripts/dev.py` does that automatically).
+SERVER_STARTED = time.time()
+
+
+def _code_mtime() -> float:
+    """Newest mtime among the backend modules this process loaded."""
+    files = [Path(__file__).resolve()]
+    for mod in ("mastery", "devtools", "photo_import", "latex_wrap"):
+        m = sys.modules.get(mod)
+        f = getattr(m, "__file__", None)
+        if f:
+            files.append(Path(f).resolve())
+    return max((f.stat().st_mtime for f in files if f.exists()), default=0.0)
+
+
+SERVER_SOURCE_MTIME = _code_mtime()
 
 COMP_META = {  # slug -> (display name, n_q, tlim, category, rounds, family)
     "amc8": ("AMC 8", 25, 40, "Math", None, "AMC"),
@@ -452,6 +474,10 @@ WS_ANS_SECTION_RE = re.compile(r"^\s*#*\s*(?:answers?|answer key|keys?|答案|�
 WS_ANS_ENTRY_RE = re.compile(r"^\s*(\d{1,3})[.)．\、]\s+(.+)$")
 WS_INLINE_ANS_RE = re.compile(r"^\s*\**\s*(?:answer|答案)\s*[:：]\s*\**\s*(.+?)\s*$", re.I)
 
+# ---------- photo -> paper (OCR a photographed worksheet, see app/photo_import.py) ----------
+PHOTOS_DIR = WORKSHEETS_DIR / "photo"  # gitignored together with worksheets/
+PHOTO_MAX_BYTES = 25 * 1024 * 1024  # 25 MB — one phone photo is ~2-6 MB
+
 
 def parse_worksheet_text(text, fallback_title):
     """Parse numbered questions from plain text / markdown.
@@ -660,9 +686,754 @@ def generate_worksheet(filename, blob, owner):
     return ws
 
 
+def _photo_validate(paper, path):
+    """Run the paper validator; returns (errors, warnings, list of messages)."""
+    try:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import validate_paper
+        problems = validate_paper.validate(paper, path)
+        items = [{"level": lvl, "code": code, "message": msg}
+                 for lvl, code, msg in problems.items]
+        return problems.errors, problems.warnings, items
+    except Exception:
+        return 0, 0, []
+
+
+def photo_ocr_page(filename, blob, owner=""):
+    """Stage 1: OCR the page; keep the image + raw blocks on disk for stage 2."""
+    import photo_import
+
+    if not blob:
+        raise ValueError("empty upload")
+    if len(blob) > PHOTO_MAX_BYTES:
+        raise ValueError("image too large (max 25 MB)")
+    width, height = photo_import.image_size(blob)
+    pid = "ph" + secrets.token_hex(4)
+    started = time.time()
+    raw = photo_import.ocr_image(blob)
+    blocks = photo_import.parse_ocr_text(raw)
+    elapsed = int((time.time() - started) * 1000)
+    PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+    (PHOTOS_DIR / ("%s.orig" % pid)).write_bytes(blob)
+    meta = {"id": pid, "file": filename, "width": width, "height": height,
+            "owner": owner, "raw": raw, "blocks": blocks, "ms": elapsed}
+    (PHOTOS_DIR / ("%s.ocr.json" % pid)).write_text(
+        json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return {"ok": True, "id": pid, "width": width, "height": height,
+            "ms": elapsed, "count": len(blocks), "raw": raw, "blocks": blocks}
+
+
+def _photo_served(paper, pid):
+    """Copy of the paper whose figure srcs point at the serving route."""
+    served = json.loads(json.dumps(paper))
+    for q in served.get("questions", []):
+        fig = q.get("figure")
+        if fig and fig.get("src"):
+            fig["src"] = "/api/photo/figure/%s/%s" % (pid, os.path.basename(fig["src"]))
+    return served
+
+
+def photo_structure_paper(pid, use_llm=True):
+    """Stage 2: turn the saved OCR blocks into a paper v1.1 (figures cropped)."""
+    import photo_import
+
+    meta_path = PHOTOS_DIR / ("%s.ocr.json" % pid)
+    img_path = PHOTOS_DIR / ("%s.orig" % pid)
+    if not meta_path.exists() or not img_path.exists():
+        raise KeyError("unknown photo id: %s" % pid)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    blob = img_path.read_bytes()
+    started = time.time()
+    paper, files = photo_import.import_blocks(
+        blob, meta["width"], meta["height"], meta["blocks"], paper_id=pid,
+        page_ref=meta.get("file"), figures_dir=pid, use_llm=use_llm)
+    elapsed = int((time.time() - started) * 1000)
+    if files:
+        (PHOTOS_DIR / pid).mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (PHOTOS_DIR / pid / name).write_bytes(data)
+    paper["x-owner"] = meta.get("owner", "")
+    paper["x-page"] = {"file": meta.get("file"), "width": meta["width"],
+                       "height": meta["height"]}
+    out = PHOTOS_DIR / ("%s.json" % pid)
+    out.write_text(json.dumps(paper, ensure_ascii=False, indent=2), encoding="utf-8")
+    errors, warnings, items = _photo_validate(paper, out)
+    return {"ok": True, "id": pid, "ms": elapsed,
+            "paper": _photo_served(paper, pid),
+            "errors": errors, "warnings": warnings, "problems": items}
+
+
+def import_photo_paper(filename, blob, owner="", use_llm=True):
+    """Photo bytes -> saved paper v1.1 (both stages back to back)."""
+    page = photo_ocr_page(filename, blob, owner=owner)
+    result = photo_structure_paper(page["id"], use_llm=use_llm)
+    result["ocr"] = {"ms": page["ms"], "count": page["count"],
+                     "raw": page["raw"], "blocks": page["blocks"]}
+    return result
+
+
+# --- admin: batch account tooling (competition testing) --------------------
+# Everything below is local test tooling. It is gated on role == "admin",
+# which is granted with `python scripts/admin_cli.py promote <user>`.
+
+ADMIN_ROLES = ("student", "teacher", "admin")
+ADMIN_DEFAULT_PASSWORD = "test1234"
+
+
+def _is_admin(user):
+    if not user:
+        return False
+    return (_read_users().get(user) or {}).get("role") == "admin"
+
+
+def _count_lines(path):
+    try:
+        with path.open("rb") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return 0
+
+
+def _user_usage(username):
+    """(saved tests, recorded results) — cheap counts, admin list only."""
+    base = USERS_DIR / username
+    tests_dir = base / "tests"
+    tests = len(list(tests_dir.glob("*.json"))) if tests_dir.is_dir() else 0
+    return tests, _count_lines(base / "results.jsonl")
+
+
+def _class_membership():
+    member = {}
+    for c in _read_classes().values():
+        for s in c.get("students", []):
+            member.setdefault(s, []).append(c["code"])
+    return member
+
+
+def admin_user_rows(query="", role="", klass="", limit=500, offset=0):
+    users = _read_users()
+    classes = _read_classes()
+    member = _class_membership()
+    needle = (query or "").strip().lower()
+    rows = []
+    for name in sorted(users):
+        u = users[name]
+        if needle and needle not in name.lower() and needle not in (u.get("school") or "").lower():
+            continue
+        if role and u.get("role", "student") != role:
+            continue
+        codes = member.get(name, [])
+        if klass and klass not in codes:
+            continue
+        tests, results = _user_usage(name)
+        rows.append({"username": name, "role": u.get("role", "student"),
+                     "school": u.get("school", ""), "created_at": u.get("created_at", ""),
+                     "classes": codes, "tests": tests, "results": results})
+    return {
+        "total": len(rows),
+        "users": rows[offset:offset + limit],
+        "classes": [{"code": c["code"], "name": c.get("name", ""),
+                     "teacher": c.get("teacher", ""),
+                     "count": len(c.get("students", []))}
+                    for c in sorted(classes.values(), key=lambda c: c["code"])],
+    }
+
+
+def admin_create_users(prefix, start=1, count=1, digits=3, password="",
+                       role="student", school="", class_code=""):
+    prefix = re.sub(r"[^a-z0-9_]", "", (prefix or "").lower())[:20]
+    if not prefix:
+        raise ValueError("prefix required (a-z0-9_)")
+    count = max(1, min(int(count or 1), 500))
+    start = max(0, int(start or 1))
+    digits = max(1, min(int(digits or 3), 6))
+    password = password or ADMIN_DEFAULT_PASSWORD
+    role = role if role in ADMIN_ROLES else "student"
+    users = _read_users()
+    classes = _read_classes()
+    if class_code and class_code not in classes:
+        raise ValueError("unknown class code")
+    created, skipped = [], []
+    for i in range(start, start + count):
+        name = ("%s%0*d" % (prefix, digits, i))[:32]
+        if name in users:
+            skipped.append(name)
+            continue
+        salt, key = _hash_password(password)
+        rec = {"username": name, "salt": salt, "key": key, "role": role,
+               "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if school:
+            rec["school"] = school[:80]
+        users[name] = rec
+        created.append(name)
+        if class_code:
+            classes[class_code].setdefault("students", []).append(name)
+    _write_users(users)
+    if class_code and created:
+        _write_classes(classes)
+    return {"ok": True, "created": created, "skipped": skipped, "password": password}
+
+
+def admin_update_user(name, data):
+    users = _read_users()
+    u = users.get(name)
+    if not u:
+        raise KeyError("no such user")
+    if data.get("password"):
+        u["salt"], u["key"] = _hash_password(str(data["password"]))
+    if data.get("role") in ADMIN_ROLES:
+        u["role"] = data["role"]
+    if "school" in data:
+        school = str(data.get("school") or "").strip()[:80]
+        if school:
+            u["school"] = school
+        else:
+            u.pop("school", None)
+    if data.get("class_code"):
+        classes = _read_classes()
+        code = str(data["class_code"])
+        if code not in classes:
+            raise ValueError("unknown class code")
+        for c in classes.values():
+            c["students"] = [s for s in c.get("students", []) if s != name]
+        classes[code].setdefault("students", []).append(name)
+        _write_classes(classes)
+    _write_users(users)
+    return {"ok": True, "user": name}
+
+
+def admin_delete_users(names, purge=False):
+    names = [str(n).strip().lower() for n in (names or []) if str(n).strip()]
+    users = _read_users()
+    removed = [n for n in names if n in users]
+    for n in removed:
+        users.pop(n)
+    if removed:
+        _write_users(users)
+        sessions = _read_sessions()
+        for sid in [s for s, v in sessions.items() if v.get("username") in removed]:
+            sessions.pop(sid, None)
+        _write_sessions(sessions)
+        classes = _read_classes()
+        touched = False
+        for c in classes.values():
+            kept = [s for s in c.get("students", []) if s not in removed]
+            if len(kept) != len(c.get("students", [])):
+                c["students"] = kept
+                touched = True
+        if touched:
+            _write_classes(classes)
+    if purge:
+        for n in removed:
+            base = USERS_DIR / n
+            if base.is_dir():
+                shutil.rmtree(base, ignore_errors=True)
+    return {"ok": True, "removed": removed, "purged": bool(purge)}
+
+
+def admin_reset_data(names):
+    """Wipe saved tests + recorded results, keep the account itself."""
+    done = []
+    for n in [str(x).strip().lower() for x in (names or []) if str(x).strip()]:
+        base = USERS_DIR / n
+        if not base.is_dir():
+            continue
+        (base / "results.jsonl").unlink(missing_ok=True)
+        tests_dir = base / "tests"
+        if tests_dir.is_dir():
+            shutil.rmtree(tests_dir, ignore_errors=True)
+        done.append(n)
+    return {"ok": True, "reset": done}
+
+
+# --- contests (OI-style, admin-published) ---------------------------------
+# A contest is a frozen paper + a submission log. The paper is generated once at
+# publish time and stored inside the contest, so every participant answers the
+# same questions even if the bank keeps changing.
+CONTESTS_DIR = ROOT / "contests"
+CONTEST_MODES = ("solo", "team")
+CONTEST_VISIBILITY = ("public", "private")
+CONTEST_SUBMIT_MODES = ("single", "multiple")
+CONTEST_STATUSES = ("draft", "published", "closed")
+
+
+def _contest_id():
+    return "c" + secrets.token_hex(4)
+
+
+def _contest_path(cid):
+    return CONTESTS_DIR / ("%s.json" % cid)
+
+
+def read_contest(cid):
+    f = _contest_path(cid)
+    if not f.is_file():
+        return None
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def write_contest(contest):
+    CONTESTS_DIR.mkdir(parents=True, exist_ok=True)
+    _contest_path(contest["id"]).write_text(
+        json.dumps(contest, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+
+
+def list_contests():
+    if not CONTESTS_DIR.is_dir():
+        return []
+    out = []
+    for f in CONTESTS_DIR.glob("*.json"):
+        try:
+            out.append(json.loads(f.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    out.sort(key=lambda c: c.get("created_at", ""), reverse=True)
+    return out
+
+
+def _subs_path(cid):
+    return CONTESTS_DIR / ("%s.subs.jsonl" % cid)
+
+
+def read_submissions(cid):
+    f = _subs_path(cid)
+    if not f.is_file():
+        return []
+    out = []
+    for line in f.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                continue
+    return out
+
+
+def append_submission(cid, rec):
+    CONTESTS_DIR.mkdir(parents=True, exist_ok=True)
+    with _store_lock:
+        with _subs_path(cid).open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _contest_team_of(contest, user):
+    for name, members in (contest.get("teams") or {}).items():
+        if user in (members or []):
+            return name
+    return None
+
+
+def contest_participants(contest):
+    people = list(contest.get("participants") or [])
+    for members in (contest.get("teams") or {}).values():
+        for m in members or []:
+            if m not in people:
+                people.append(m)
+    return people
+
+
+def contest_can_see(contest, user, admin=False):
+    if admin:
+        return True
+    if contest.get("visibility") == "public":
+        return True
+    return bool(user) and user in contest_participants(contest)
+
+
+def _contest_ts(value):
+    """Parse the timestamps the admin form sends (datetime-local or plain date)."""
+    raw = str(value or "").strip().replace("T", " ")
+    if not raw:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(raw, fmt))
+        except ValueError:
+            continue
+    return None
+
+
+def contest_window(contest):
+    """-> (state, seconds_left). state: pending | running | closed."""
+    now = time.time()
+    start = _contest_ts(contest.get("start_at"))
+    end = _contest_ts(contest.get("end_at"))
+    if end is not None and now > end:
+        return "closed", 0
+    if start is not None and now < start:
+        return "pending", int(start - now)
+    return "running", (int(end - now) if end is not None else None)
+
+
+def _grade_answer(q, given):
+    """Same rules the browser uses, but authoritative: the server decides."""
+    given = str(given or "").strip()
+    answer = str(q.get("answer") or "").strip()
+    if not given or not answer:
+        return False
+    if q.get("choices"):
+        return given.upper() == answer.upper()
+    if q.get("type") == "numeric":
+        try:
+            g, w = float(given), float(answer)
+        except ValueError:
+            return False
+        return abs(g - w) <= max(0.02 * abs(w), 1e-9)
+    strip = lambda s: (s.replace(",", "").replace(" ", "").lstrip("0") or "0").upper()  # noqa: E731
+    return strip(given) == strip(answer)
+
+
+def contest_paper_view(paper):
+    """Paper as a participant may see it: no answers, no solutions.
+
+    The runner grades nothing in contest mode — the server does — so shipping the
+    keys to the browser would just hand out the answer sheet.
+    """
+    if not paper:
+        return None
+    out = dict(paper)
+    questions = []
+    for q in paper.get("questions", []):
+        q = dict(q)
+        for key in ("answer", "solution", "solution_zh"):
+            q.pop(key, None)
+        questions.append(q)
+    out["questions"] = questions
+    return out
+
+
+def contest_card(contest, user=None, admin=False):
+    state, left = contest_window(contest)
+    people = contest_participants(contest)
+    paper = contest.get("paper") or {}
+    return {
+        "id": contest["id"],
+        "title": contest.get("title"),
+        "description": contest.get("description") or "",
+        "mode": contest.get("mode"),
+        "visibility": contest.get("visibility"),
+        "submissions": contest.get("submissions"),
+        "status": contest.get("status"),
+        "state": state,
+        "seconds_left": left,
+        "start_at": contest.get("start_at"),
+        "end_at": contest.get("end_at"),
+        "duration_min": contest.get("duration_min"),
+        "team_size": contest.get("team_size"),
+        "paper": {
+            "competition": paper.get("competition"),
+            "title": paper.get("title"),
+            "n_questions": len(paper.get("questions") or []),
+            "total_points": paper.get("total_points"),
+            "bank_version": paper.get("bank_version"),
+            "slug": (contest.get("paper_source") or {}).get("slug"),
+        },
+        "participants": len(people),
+        "joined": bool(user) and user in people,
+        "teams": {name: len(members or []) for name, members in (contest.get("teams") or {}).items()},
+        "created_by": contest.get("created_by"),
+        "created_at": contest.get("created_at"),
+        "submission_count": len(read_submissions(contest["id"])),
+        "is_admin": admin,
+    }
+
+
+def contests_for(user, admin=False):
+    out = []
+    for contest in list_contests():
+        if not admin and contest.get("status") == "draft":
+            continue  # drafts are the author's business
+        if not contest_can_see(contest, user, admin):
+            continue
+        out.append(contest_card(contest, user, admin))
+    return out
+
+
+def create_contest(creator, data):
+    slug = str(data.get("slug") or "").strip()
+    if slug not in COMP_META:
+        raise ValueError("unknown competition")
+    name, _n, tlim, _cat, rounds, _fam = COMP_META[slug]
+    round_name = str(data.get("round") or "").strip() or None
+    if rounds:
+        if round_name not in rounds:
+            round_name = list(rounds)[0]
+    else:
+        round_name = None
+    try:
+        version = 2 if int(data.get("version") or 1) == 2 else 1
+    except (TypeError, ValueError):
+        version = 1
+    try:
+        duration = int(data.get("duration_min") or tlim)
+    except (TypeError, ValueError):
+        duration = tlim
+    duration = max(1, min(600, duration))
+    mode = data.get("mode") if data.get("mode") in CONTEST_MODES else "solo"
+    visibility = data.get("visibility") if data.get("visibility") in CONTEST_VISIBILITY else "public"
+    submissions = data.get("submissions") if data.get("submissions") in CONTEST_SUBMIT_MODES else "multiple"
+    try:
+        team_size = max(1, min(50, int(data.get("team_size") or 3)))
+    except (TypeError, ValueError):
+        team_size = 3
+    contest = {
+        "id": _contest_id(),
+        "title": (str(data.get("title") or "").strip()[:120]) or (name + " contest"),
+        "description": str(data.get("description") or "").strip()[:2000],
+        "mode": mode,
+        "visibility": visibility,
+        "submissions": submissions,
+        "team_size": team_size,
+        "status": "draft",
+        "paper_source": {"slug": slug, "round": round_name, "version": version},
+        "paper": None,
+        "duration_min": duration,
+        "start_at": str(data.get("start_at") or "").strip() or None,
+        "end_at": str(data.get("end_at") or "").strip() or None,
+        "participants": [],
+        "teams": {},
+        "created_by": creator,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    write_contest(contest)
+    return contest
+
+
+def update_contest(contest, data):
+    """Settings are frozen once published: only the blurb and the end time may move."""
+    if contest.get("status") == "draft":
+        if "title" in data:
+            contest["title"] = (str(data.get("title") or "").strip()[:120]) or contest["title"]
+        if "description" in data:
+            contest["description"] = str(data.get("description") or "").strip()[:2000]
+        for key in ("mode", "visibility", "submissions"):
+            if data.get(key) in (CONTEST_MODES, CONTEST_VISIBILITY, CONTEST_SUBMIT_MODES)[
+                    ("mode", "visibility", "submissions").index(key)]:
+                contest[key] = data[key]
+        try:
+            contest["team_size"] = max(1, min(50, int(data.get("team_size") or contest["team_size"])))
+        except (TypeError, ValueError):
+            pass
+        try:
+            contest["duration_min"] = max(1, min(600, int(data.get("duration_min") or contest["duration_min"])))
+        except (TypeError, ValueError):
+            pass
+        for key in ("start_at", "end_at"):
+            if key in data:
+                contest[key] = str(data.get(key) or "").strip() or None
+    if "title" in data and contest.get("status") != "draft":
+        contest["title"] = (str(data.get("title") or "").strip()[:120]) or contest["title"]
+    if "description" in data and contest.get("status") != "draft":
+        contest["description"] = str(data.get("description") or "").strip()[:2000]
+    if "end_at" in data:
+        contest["end_at"] = str(data.get("end_at") or "").strip() or None
+    write_contest(contest)
+    return contest
+
+
+def publish_contest(contest):
+    if contest.get("status") == "published":
+        return contest
+    src = contest.get("paper_source") or {}
+    slug = src.get("slug")
+    if slug not in COMP_META:
+        raise ValueError("paper source is gone")
+    paper = generate_test(slug, src.get("round"), None, version=src.get("version") or 1, save=False)
+    if not paper and (src.get("version") or 1) == 2:
+        paper = generate_test(slug, src.get("round"), None, version=1, save=False)
+    if not paper:
+        raise ValueError("bank incomplete for this competition")
+    paper["id"] = "contest_" + contest["id"]
+    paper["title"] = contest["title"]
+    paper["time_limit_min"] = contest.get("duration_min") or paper.get("time_limit_min")
+    contest["paper"] = paper
+    contest["status"] = "published"
+    contest["published_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    write_contest(contest)
+    return contest
+
+
+def _problem_label(index):
+    """0 -> A, 25 -> Z, then 27, 28 ... for absurdly long papers."""
+    return chr(65 + index) if index < 26 else str(index + 1)
+
+
+def contest_leaderboard(contest):
+    subs = read_submissions(contest["id"])
+    best = {}
+    attempts = {}
+    for rec in subs:
+        u = rec.get("user")
+        if not u:
+            continue
+        attempts[u] = attempts.get(u, 0) + 1
+        cur = best.get(u)
+        key = ((rec.get("score") or 0), -(rec.get("duration_s") or 0))
+        if cur is None or key > ((cur.get("score") or 0), -(cur.get("duration_s") or 0)):
+            best[u] = rec
+    paper_qs = (contest.get("paper") or {}).get("questions") or []
+    labels = [_problem_label(i) for i in range(len(paper_qs))]
+    users_map = _read_users()
+    rows = []
+    for u, rec in best.items():
+        # Per-problem cells come from the *best* attempt, so the ranklist columns
+        # always add up to the Mark shown on the same row.
+        status = {}
+        for it in rec.get("items") or []:
+            n = it.get("n")
+            if it.get("correct"):
+                status[n] = "ac"
+            elif it.get("answered", True):
+                status[n] = "wa"
+        problems = []
+        for i, q in enumerate(paper_qs):
+            problems.append({
+                "n": q.get("n"),
+                "label": labels[i],
+                "points": q.get("points") or 1,
+                "status": status.get(q.get("n"), "none"),
+            })
+        rows.append({
+            "user": u,
+            "nick": (users_map.get(u) or {}).get("nick") or u,
+            "team": _contest_team_of(contest, u),
+            "score": rec.get("score") or 0,
+            "total": rec.get("total") or 0,
+            "answered": rec.get("answered") or 0,
+            "solved": sum(1 for p in problems if p["status"] == "ac"),
+            "problems": problems,
+            "duration_s": rec.get("duration_s"),
+            "submitted_at": rec.get("submitted_at"),
+            "attempts": attempts.get(u, 0),
+        })
+    rows.sort(key=lambda r: (-r["score"], r["duration_s"] if r["duration_s"] is not None else 10 ** 9, r["user"]))
+    for i, r in enumerate(rows, 1):
+        r["rank"] = i
+    teams = []
+    if contest.get("mode") == "team":
+        agg = {}
+        for name in (contest.get("teams") or {}):
+            agg[name] = {"team": name, "score": 0, "total": 0, "members": [], "attempts": 0,
+                         "duration_s": 0, "submitted": 0, "solved": 0,
+                         "problems": [{"n": q.get("n"), "label": labels[i],
+                                       "points": q.get("points") or 1, "status": "none"}
+                                      for i, q in enumerate(paper_qs)]}
+        for r in rows:
+            bucket = agg.get(r["team"]) if r["team"] else None
+            if not bucket:
+                continue
+            bucket["score"] += r["score"]
+            bucket["total"] = max(bucket["total"], r["total"])
+            bucket["members"].append(r["user"])
+            bucket["attempts"] += r["attempts"]
+            bucket["duration_s"] += r["duration_s"] or 0
+            bucket["submitted"] += 1
+            for cell, mine in zip(bucket["problems"], r["problems"]):
+                if mine["status"] == "ac":
+                    cell["status"] = "ac"
+                elif mine["status"] == "wa" and cell["status"] != "ac":
+                    cell["status"] = "wa"
+        for t in agg.values():
+            t["solved"] = sum(1 for p in t["problems"] if p["status"] == "ac")
+        teams = sorted(agg.values(), key=lambda t: (-t["score"], t["duration_s"], t["team"]))
+        for i, t in enumerate(teams, 1):
+            t["rank"] = i
+    return {
+        "rows": rows,
+        "teams": teams,
+        "columns": [{"n": q.get("n"), "label": labels[i], "points": q.get("points") or 1}
+                    for i, q in enumerate(paper_qs)],
+        "mode": contest.get("mode"),
+        "submissions": contest.get("submissions"),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def contest_submit(contest, user, data):
+    if contest.get("status") != "published":
+        raise ValueError("contest is not open")
+    state, _left = contest_window(contest)
+    if state == "pending":
+        raise ValueError("contest has not started yet")
+    if state == "closed":
+        raise ValueError("contest has ended")
+    if user not in contest_participants(contest):
+        raise PermissionError("not a participant")
+    mine = [s for s in read_submissions(contest["id"]) if s.get("user") == user]
+    if contest.get("submissions") == "single" and mine:
+        raise ValueError("only one submission allowed")
+    paper = contest.get("paper") or {}
+    answers = data.get("answers") if isinstance(data.get("answers"), dict) else {}
+    score = total = 0
+    items = []
+    for q in paper.get("questions", []):
+        pts = q.get("points") or 1
+        total += pts
+        given = answers.get(str(q.get("n")))
+        if given is None:
+            given = answers.get(q.get("n"))
+        ok = _grade_answer(q, given)
+        if ok:
+            score += pts
+        items.append({
+            "n": q.get("n"), "correct": ok, "qid": q.get("qid"),
+            "answered": given is not None and str(given).strip() != "",
+            "topic": (q.get("classification") or {}).get("primary"),
+            "level": (q.get("difficulty") or {}).get("level"),
+            "type": q.get("type"),
+            "bank": (contest.get("paper_source") or {}).get("slug"),
+        })
+    try:
+        duration = max(0, min(24 * 3600, int(data.get("duration_s") or 0)))
+    except (TypeError, ValueError):
+        duration = 0
+    rec = {
+        "contest_id": contest["id"],
+        "user": user,
+        "team": _contest_team_of(contest, user),
+        "score": score,
+        "total": total,
+        "answered": sum(1 for v in answers.values() if str(v).strip()),
+        "duration_s": duration,
+        "items": items,
+        "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    append_submission(contest["id"], rec)
+    # Contests count towards the rating: record the attempt like a normal paper.
+    rfile = _results_file(user)
+    row = {
+        "test_id": "contest_%s" % contest["id"],
+        "title": contest.get("title"),
+        "competition": (contest.get("paper") or {}).get("competition") or "Contest",
+        "score": score,
+        "total": total,
+        "answered": rec["answered"],
+        "duration_s": duration,
+        "items": _clean_items(items),
+        "contest_id": contest["id"],
+        "submitted_at": rec["submitted_at"],
+        "user": user,
+    }
+    try:
+        rfile.parent.mkdir(parents=True, exist_ok=True)
+        with _store_lock:
+            with rfile.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    board = contest_leaderboard(contest)
+    my_rank = next((r["rank"] for r in board["rows"] if r["user"] == user), None)
+    return {"ok": True, "score": score, "total": total, "attempts": len(mine) + 1,
+            "rank": my_rank, "leaderboard": board["rows"],
+        "team_board": board["teams"], "columns": board["columns"]}
+
+
 def _pk_game_path(gid):
     return PK_DIR / f"{gid}.json"
-
 
 def _read_pk(gid):
     f = _pk_game_path(gid)
@@ -1437,11 +2208,13 @@ def search_questions(query=None, comps=None, version=None, domain=None, topic=No
     }
 
 
-def generate_test(slug, round_name=None, user=None, version=1):
+def generate_test(slug, round_name=None, user=None, version=1, save=True):
     """Assemble a new mock: one eligible variant per position, never reusing a source
     that appeared in any previously generated test.
 
     ``version`` picks the bank: 1 = classic, 2 = figure bank (bank/v2/<slug>.json).
+    ``save=False`` returns the paper without writing it to tests/ — contests keep
+    their frozen paper inside the contest record instead.
     Returns None if any required position has no eligible variant (proof problems
     and problems without a solution are excluded), which is what lets the HTTP
     layer fall back from version 2 to version 1.
@@ -1505,6 +2278,8 @@ def generate_test(slug, round_name=None, user=None, version=1):
                 figure["src"] = "/" + src
         q = {
             "n": pos, "source": v["source"], "question": v["question"],
+            "qid": v.get("qid") or "q" + hashlib.sha1(
+                f"{v['source']}\0{v['question']}".encode("utf-8")).hexdigest()[:12],
             "choices": v.get("choices"), "answer": v["answer"], "solution": v.get("solution"),
             "type": v.get("type", "integer_answer" if slug == "aime" else "multiple_choice"),
             "points": pts,
@@ -1536,9 +2311,10 @@ def generate_test(slug, round_name=None, user=None, version=1):
         "total_points": total_points,
         "questions": questions,
     }
-    (tests_dir / f"{test['id']}.json").write_text(
-        json.dumps(test, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    if save:
+        (tests_dir / f"{test['id']}.json").write_text(
+            json.dumps(test, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
     test["reused_positions"] = reused
     return test
 
@@ -1700,6 +2476,37 @@ def compute_stats(user=None):
         "avg_pct": round(sum(r["score"] / r["total"] * 100 for r in graded) / len(graded), 1) if graded else None,
         "per_competition": comps,
     }
+
+
+def _clean_items(raw):
+    """Per-question outcomes sent by the runner -> a compact, bounded list.
+
+    Only the fields the mastery model needs survive, so results.jsonl cannot be
+    inflated (or poisoned) by whatever a client decides to post.
+    """
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw[:mastery.MAX_ITEMS_PER_ATTEMPT]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            n = int(item.get("n"))
+        except (TypeError, ValueError):
+            continue
+        rec = {"n": n, "correct": bool(item.get("correct"))}
+        for key, cap in (("qid", 80), ("topic", 120), ("type", 32), ("bank", 80)):
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                rec[key] = value[:cap]
+        try:
+            level = int(item.get("level"))
+        except (TypeError, ValueError):
+            level = None
+        if level is not None and 1 <= level <= 60:
+            rec["level"] = level
+        out.append(rec)
+    return out
 
 
 def read_reports(limit=200, user=None):
@@ -2169,6 +2976,17 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(data)
         elif path == "/api/stats":
             self._send(json.dumps(compute_stats(user)))
+        elif path == "/api/mastery":
+            # Mastery is per-account evidence: no login, no numbers.
+            if not user:
+                self._send('{"error": "login required"}', code=401)
+            else:
+                try:
+                    payload = mastery.summarize(read_results(user), load_taxonomy())
+                except Exception as exc:  # never let a bad row take the page down
+                    self._send(json.dumps({"error": "mastery failed: %s" % exc}), code=500)
+                else:
+                    self._send(json.dumps(payload, ensure_ascii=False))
         elif m := re.match(r"^/api/test/([a-z0-9_]+)$", path):
             f = self._test_file(m.group(1), user)
             if f and f.exists():
@@ -2199,6 +3017,138 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(f.read_bytes())
             else:
                 self._send('{"error": "not found"}', code=404)
+        elif m := re.match(r"^/api/photo/figure/(ph[a-f0-9]{8})/([A-Za-z0-9_-]{1,40}\.png)$", path):
+            f = PHOTOS_DIR / m.group(1) / m.group(2)
+            if f.is_file():
+                self._send(f.read_bytes(), "image/png")
+            else:
+                self._send('{"error": "figure not found"}', code=404)
+        elif m := re.match(r"^/api/photo/paper/(ph[a-f0-9]{8})$", path):
+            f = PHOTOS_DIR / ("%s.json" % m.group(1))
+            if f.is_file():
+                self._send(f.read_bytes())
+            else:
+                self._send('{"error": "not found"}', code=404)
+        elif path == "/api/contests":
+            # Contest list: admins see drafts too; everyone else only what they may open.
+            admin = _is_admin(user)
+            self._send(json.dumps({"contests": contests_for(user, admin), "is_admin": admin},
+                                  ensure_ascii=False), "application/json; charset=utf-8")
+        elif m := re.match(r"^/api/contest/(c[a-f0-9]{8})$", path):
+            contest = read_contest(m.group(1))
+            if not contest:
+                self._send('{"error": "not found"}', code=404)
+                return
+            admin = _is_admin(user)
+            if not contest_can_see(contest, user, admin):
+                self._send('{"error": "not invited"}', code=403)
+                return
+            state, left = contest_window(contest)
+            detail = contest_card(contest, user, admin)
+            detail["state"] = state
+            detail["seconds_left"] = left
+            detail["participants_list"] = contest_participants(contest)
+            detail["teams_detail"] = contest.get("teams") or {}
+            detail["paper_detail"] = None
+            if contest.get("status") != "draft" and state != "pending":
+                detail["paper_detail"] = contest_paper_view(contest.get("paper"))
+            mine = [s for s in read_submissions(contest["id"]) if s.get("user") == user]
+            detail["my_attempts"] = [
+                {"score": s.get("score"), "total": s.get("total"),
+                 "duration_s": s.get("duration_s"), "submitted_at": s.get("submitted_at")}
+                for s in mine
+            ]
+            if contest.get("status") != "draft":
+                board = contest_leaderboard(contest)
+                detail["leaderboard"] = board["rows"]
+                detail["team_board"] = board["teams"]
+                detail["columns"] = board["columns"]
+            self._send(json.dumps(detail, ensure_ascii=False), "application/json; charset=utf-8")
+        elif m := re.match(r"^/api/contest/(c[a-f0-9]{8})/leaderboard$", path):
+            contest = read_contest(m.group(1))
+            if not contest:
+                self._send('{"error": "not found"}', code=404)
+            elif not contest_can_see(contest, user, _is_admin(user)):
+                self._send('{"error": "not invited"}', code=403)
+            else:
+                board = contest_leaderboard(contest)
+                state, left = contest_window(contest)
+                payload = {
+                    "ok": True,
+                    "leaderboard": board["rows"],
+                    "team_board": board["teams"],
+                    "columns": board["columns"],
+                    "state": state,
+                    "seconds_left": left,
+                    "updated_at": board["updated_at"],
+                }
+                self._send(json.dumps(payload, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+        elif m := re.match(r"^/api/contest/(c[a-f0-9]{8})/paper$", path):
+            contest = read_contest(m.group(1))
+            if not contest:
+                self._send('{"error": "not found"}', code=404)
+                return
+            if not user:
+                self._send('{"error": "login required"}', code=401)
+                return
+            if not contest_can_see(contest, user, _is_admin(user)):
+                self._send('{"error": "not invited"}', code=403)
+                return
+            if contest.get("status") != "published":
+                self._send('{"error": "contest is not open"}', code=400)
+                return
+            state, left = contest_window(contest)
+            if state == "pending":
+                self._send('{"error": "contest has not started yet"}', code=400)
+                return
+            if user not in contest_participants(contest):
+                self._send('{"error": "not a participant"}', code=403)
+                return
+            mine = [s for s in read_submissions(contest["id"]) if s.get("user") == user]
+            if state == "closed" or (contest.get("submissions") == "single" and mine):
+                # Never echo the raw submission: it carries per-question correctness,
+                # which would hand out the answer key while the contest is still running.
+                last = None
+                if mine:
+                    prev = mine[-1]
+                    last = {"score": prev.get("score"), "total": prev.get("total"),
+                            "answered": prev.get("answered"),
+                            "duration_s": prev.get("duration_s"),
+                            "submitted_at": prev.get("submitted_at")}
+                self._send(json.dumps({
+                    "ok": False, "closed": True, "state": state,
+                    "attempts": len(mine),
+                    "last": last,
+                }, ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            self._send(json.dumps({
+                "ok": True,
+                "state": state,
+                "seconds_left": left,
+                "attempts": len(mine),
+                "test": contest_paper_view(contest.get("paper")),
+            }, ensure_ascii=False), "application/json; charset=utf-8")
+        elif path == "/api/admin/build":
+            # Admin panel: which commit is checked out, how old this process is,
+            # whether the frontend bundle is behind its sources.
+            if not _is_admin(user):
+                self._send('{"error": "admin only"}', code=403)
+                return
+            self._send(json.dumps(devtools.build_info(SERVER_STARTED, SERVER_SOURCE_MTIME),
+                                  ensure_ascii=False))
+        elif path == "/api/admin/users":
+            # Admin panel: every account, with usage counts + class membership.
+            if not _is_admin(user):
+                self._send('{"error": "admin only"}', code=403)
+                return
+            from urllib.parse import parse_qs
+            qs = parse_qs(self.path.partition("?")[2])
+            get = lambda k, d="": (qs.get(k) or [d])[0]
+            limit = max(1, min(_as_int(get("limit", "500")), 1000))
+            offset = max(0, _as_int(get("offset", "0")))
+            payload = admin_user_rows(get("q"), get("role"), get("class"), limit, offset)
+            self._send(json.dumps(payload, ensure_ascii=False))
         elif not path.startswith("/api/") and self._serve_web(path):
             pass  # React SPA asset or client-side route
         else:
@@ -2330,6 +3280,7 @@ class Handler(BaseHTTPRequestHandler):
                     "answered": data.get("answered", 0),
                     "duration_s": data.get("duration_s"),
                     "details": _clean_details(data.get("details")),
+                    "items": _clean_items(data.get("items")),
                     "submitted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "user": user,
                 }
@@ -2754,6 +3705,43 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(json.dumps(ws, ensure_ascii=False))
             except Exception as e:
                 self._send(json.dumps({"error": str(e)}), code=400)
+        elif path == "/api/photo/import":
+            try:
+                import base64
+                data = self._read_body()
+                raw_name = os.path.basename(data.get("filename") or "page.png")[:120]
+                blob = base64.b64decode(data.get("data_b64") or "", validate=True)
+                use_llm = data.get("use_llm", True) is not False
+                self._send(json.dumps(import_photo_paper(raw_name, blob, user or "", use_llm),
+                                      ensure_ascii=False))
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+        elif path == "/api/photo/ocr":
+            # Stage 1 only: the browser shows the raw blocks while stage 2 runs.
+            try:
+                import base64
+                data = self._read_body()
+                raw_name = os.path.basename(data.get("filename") or "page.png")[:120]
+                blob = base64.b64decode(data.get("data_b64") or "", validate=True)
+                self._send(json.dumps(photo_ocr_page(raw_name, blob, user or ""),
+                                      ensure_ascii=False))
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+        elif path == "/api/photo/structure":
+            # Stage 2: structurer over the blocks saved by /api/photo/ocr.
+            try:
+                data = self._read_body()
+                pid = str(data.get("id") or "")[:20]
+                if not re.fullmatch(r"ph[a-f0-9]{8}", pid):
+                    self._send(json.dumps({"error": "bad photo id"}), code=400)
+                    return
+                use_llm = data.get("use_llm", True) is not False
+                self._send(json.dumps(photo_structure_paper(pid, use_llm),
+                                      ensure_ascii=False))
+            except KeyError as e:
+                self._send(json.dumps({"error": str(e)}), code=404)
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
         elif path == "/api/practice":
             if not user:
                 self._send('{"ok": true, "guest": true}')
@@ -2781,6 +3769,190 @@ class Handler(BaseHTTPRequestHandler):
                 _save_json(pfile, stats)
             self._send(json.dumps({"ok": True, "stats": stats,
                                    "new_best_pct": new_best_pct, "new_best_time": new_best_time}))
+        elif path == "/api/contest/create":
+            if not _is_admin(user):
+                self._send('{"error": "admin only"}', code=403)
+                return
+            try:
+                data = self._read_body()
+                contest = create_contest(user, data)
+            except ValueError as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+                return
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+                return
+            self._send(json.dumps({"ok": True, "contest": contest_card(contest, user, True)},
+                                  ensure_ascii=False))
+        elif m := re.match(
+                r"^/api/contest/(c[a-f0-9]{8})/(publish|close|delete|join|invite|teams|update|submit)$",
+                path):
+            cid, action = m.group(1), m.group(2)
+            contest = read_contest(cid)
+            if not contest:
+                self._send('{"error": "not found"}', code=404)
+                return
+            admin = _is_admin(user)
+            try:
+                data = self._read_body()
+            except Exception:
+                data = {}
+            try:
+                if action == "submit":
+                    if not user:
+                        self._send('{"error": "login required"}', code=401)
+                        return
+                    out = contest_submit(contest, user, data)
+                    self._send(json.dumps(out, ensure_ascii=False))
+                elif action == "join":
+                    # Public contests are self-service; private ones need an invite.
+                    if not user:
+                        self._send('{"error": "login required"}', code=401)
+                        return
+                    if contest.get("status") != "published":
+                        self._send('{"error": "contest is not open"}', code=400)
+                        return
+                    if contest.get("visibility") == "private" and user not in contest_participants(contest):
+                        self._send('{"error": "not invited"}', code=403)
+                        return
+                    if user not in contest_participants(contest):
+                        contest.setdefault("participants", []).append(user)
+                        if contest.get("mode") == "team" and not _contest_team_of(contest, user):
+                            teams = contest.setdefault("teams", {})
+                            size = int(contest.get("team_size") or 3)
+                            target = next((n for n in sorted(teams) if len(teams[n]) < size), None)
+                            if target is None:
+                                target = "Team %d" % (len(teams) + 1)
+                                teams[target] = []
+                            teams[target].append(user)
+                        write_contest(contest)
+                    self._send(json.dumps({"ok": True, "contest": contest_card(contest, user, True)},
+                                          ensure_ascii=False))
+                elif not admin:
+                    self._send('{"error": "admin only"}', code=403)
+                elif action == "publish":
+                    contest = publish_contest(contest)
+                    self._send(json.dumps({"ok": True, "contest": contest_card(contest, user, True)},
+                                          ensure_ascii=False))
+                elif action == "close":
+                    contest["status"] = "closed"
+                    write_contest(contest)
+                    self._send(json.dumps({"ok": True, "contest": contest_card(contest, user, True)},
+                                          ensure_ascii=False))
+                elif action == "delete":
+                    _contest_path(cid).unlink(missing_ok=True)
+                    _subs_path(cid).unlink(missing_ok=True)
+                    self._send('{"ok": true}')
+                elif action == "update":
+                    contest = update_contest(contest, data)
+                    self._send(json.dumps({"ok": True, "contest": contest_card(contest, user, True)},
+                                          ensure_ascii=False))
+                elif action == "invite":
+                    names = [str(x).strip().lower() for x in (data.get("users") or []) if str(x).strip()]
+                    known = _read_users()
+                    added, missing = [], []
+                    for n in names:
+                        if n not in known:
+                            missing.append(n)
+                            continue
+                        if n not in contest_participants(contest):
+                            contest.setdefault("participants", []).append(n)
+                            added.append(n)
+                        team = str(data.get("team") or "").strip()
+                        if team:
+                            teams = contest.setdefault("teams", {})
+                            teams.setdefault(team, [])
+                            if n not in teams[team]:
+                                teams[team].append(n)
+                    write_contest(contest)
+                    self._send(json.dumps({"ok": True, "added": added, "missing": missing,
+                                           "contest": contest_card(contest, user, True)},
+                                          ensure_ascii=False))
+                elif action == "teams":
+                    teams = data.get("teams") or {}
+                    if not isinstance(teams, dict):
+                        self._send('{"error": "teams must be an object"}', code=400)
+                        return
+                    known = _read_users()
+                    clean = {}
+                    for name, members in teams.items():
+                        name = str(name).strip()[:40]
+                        if not name:
+                            continue
+                        clean[name] = [str(m).strip().lower() for m in (members or [])
+                                       if str(m).strip().lower() in known]
+                    contest["teams"] = clean
+                    people = contest.setdefault("participants", [])
+                    for members in clean.values():
+                        for m in members:
+                            if m not in people:
+                                people.append(m)
+                    write_contest(contest)
+                    self._send(json.dumps({"ok": True, "contest": contest_card(contest, user, True)},
+                                          ensure_ascii=False))
+            except PermissionError as e:
+                self._send(json.dumps({"error": str(e)}), code=403)
+            except ValueError as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+        elif path.startswith("/api/admin/"):
+            # Admin panel actions. Local test tooling: competition dry runs.
+            if not _is_admin(user):
+                self._send('{"error": "admin only"}', code=403)
+                return
+            try:
+                data = self._read_body()
+            except Exception:
+                self._send('{"error": "bad json"}', code=400)
+                return
+            try:
+                if path == "/api/admin/users":
+                    out = admin_create_users(
+                        data.get("prefix"), data.get("start", 1), data.get("count", 1),
+                        data.get("digits", 3), data.get("password") or "",
+                        data.get("role") or "student", data.get("school") or "",
+                        data.get("class_code") or "")
+                    self._send(json.dumps(out, ensure_ascii=False))
+                elif path == "/api/admin/user/update":
+                    out = admin_update_user(str(data.get("user") or "").strip().lower(), data)
+                    self._send(json.dumps(out, ensure_ascii=False))
+                elif path == "/api/admin/users/delete":
+                    out = admin_delete_users(data.get("names") or [], bool(data.get("purge")))
+                    self._send(json.dumps(out, ensure_ascii=False))
+                elif path == "/api/admin/users/reset":
+                    out = admin_reset_data(data.get("names") or [])
+                    self._send(json.dumps(out, ensure_ascii=False))
+                elif path == "/api/admin/impersonate":
+                    target = str(data.get("user") or "").strip().lower()
+                    if target not in _read_users():
+                        self._send('{"error": "no such user"}', code=404)
+                        return
+                    back = _parse_cookies(self.headers.get("Cookie")).get("session_id")
+                    sid = _make_session(target)
+                    self._send(json.dumps({"ok": True, "user": target, "back": back}),
+                               cookies=[self._cookie("session_id", sid, SESSION_DAYS * 86400)])
+                elif path == "/api/admin/impersonate/back":
+                    sid = str(data.get("sid") or "")
+                    sessions = _read_sessions()
+                    owner = (sessions.get(sid) or {}).get("username")
+                    if not owner or not _is_admin(owner):
+                        self._send('{"error": "invalid admin session"}', code=403)
+                        return
+                    self._send(json.dumps({"ok": True, "user": owner}),
+                               cookies=[self._cookie("session_id", sid, SESSION_DAYS * 86400)])
+                elif path == "/api/admin/build/rebuild":
+                    # Runs `npm run build` in a background thread; the panel polls
+                    # /api/admin/build to watch it finish.
+                    self._send(json.dumps(devtools.start_rebuild(), ensure_ascii=False))
+                else:
+                    self._send('{"error": "not found"}', code=404)
+            except KeyError as e:
+                self._send(json.dumps({"error": str(e).strip("'\"")}), code=404)
+            except ValueError as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}), code=400)
         else:
             self._send('{"error": "not found"}', code=404)
 
