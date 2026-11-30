@@ -39,7 +39,14 @@ export default function App() {
         <Route path="tests" element={<MyTests />} />
         <Route path="stats" element={<Stats />} />
         <Route path="analysis" element={<Analysis />} />
-        <Route path="questions" element={<Bank />} />
+        <Route
+          path="questions"
+          element={
+            <RequireAuth>
+              <Bank />
+            </RequireAuth>
+          }
+        />
         <Route path="whiteboard" element={<Whiteboard />} />
         <Route
           path="mistakes"

@@ -2688,6 +2688,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(json.dumps(tax_doc))
         elif path == "/api/questions":
             # Bank browser: search + filter over every question on disk.
+            # Login-gated: the bank is a signed-in feature.
+            if not user:
+                self._send('{"error": "login required"}', code=401)
+                return
             from urllib.parse import parse_qs
             qs = parse_qs(self.path.partition("?")[2])
             one = lambda k: (qs.get(k) or [None])[0]  # noqa: E731
